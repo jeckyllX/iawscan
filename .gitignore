@@ -1,0 +1,25 @@
+# Local logs and hardware captures (may contain machine/hardware identifiers)
+dmesg.log
+*.log
+
+# Local agent instructions
+AGENTS.md
+
+# Recorded vehicle sessions
+sessions/
+
+# Cloned upstream reference repositories
+reference/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+build/
+dist/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

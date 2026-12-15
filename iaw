@@ -1,0 +1,7 @@
+#!/usr/bin/env python3
+"""Convenience launcher for the IAW command-line tool."""
+
+from iawscan.cli import main
+
+if __name__ == "__main__":
+    raise SystemExit(main())
