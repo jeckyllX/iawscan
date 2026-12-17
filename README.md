@@ -104,9 +104,22 @@ python3 -m iawscan shell --record ./sessions
 # Offline simulation mode
 python3 -m iawscan --sim diagnose
 python3 -m iawscan --sim shell
+
+# Read-only Airbag diagnostics (FIAT-9141 / KWP-71, cabin 3-pin plug)
+python3 -m iawscan airbag info --protocol auto --record ./sessions
+python3 -m iawscan airbag faults --protocol auto --record ./sessions
+python3 -m iawscan airbag faults --sim --json
 ```
 
 Pass `--compat` if a USB-serial adapter drops frames (increases inter-byte polling delay from `4 ms` to `20 ms`). Pass `--json` on supported commands for machine-readable output.
+
+## Airbag Diagnostics (Read-Only `FIAT-9141` / `KWP-71`)
+
+`iawscan airbag` implements a strictly read-only `FIAT-9141` and `KWP-71` block-exchange transport (5-baud slow init, ISO keyword handshake, unsolicited ECU ID strings, and `0x07 ReadTroubleCodes`) over the same KKL USB cable and Fiat 3-pin adapter.
+
+- **Physical connection:** Connect the 3-pin adapter to the dedicated cabin Airbag 3-pin plug (2 wires: White/Red K-line and Black/Violet ground), not the engine-bay injection plug. Supply `+12 V` and ground to the adapter clips and turn ignition to **MAR (ON)** with the engine **OFF**.
+- **Read-only safety boundary:** The transport only permits passive block titles (`0x00 RequestID`, `0x06 Disconnect`, `0x07 ReadTroubleCodes`, `0x09 Empty ACK`). Erase (`0x05`), memory write, and actuator opcodes are rejected by the transport.
+- **Wire capture:** Pass `--record ./sessions` to save `session.json` and `wire.jsonl` containing the raw 5-baud init byte, ISO keyword bytes, ECU ID blocks, and raw 5-byte fault groups for inspection before attempting any fault-clearing procedure.
 
 ## Safety Guardrails & Hazardous Commands
 

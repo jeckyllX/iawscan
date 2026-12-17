@@ -12,6 +12,12 @@ from typing import Any, Callable
 import serial
 
 from . import __version__
+from .airbag import (
+    AirbagConnectionInfo,
+    AirbagFaultReport,
+    read_airbag_faults,
+    read_airbag_info,
+)
 from .ecus import get_ecu, list_ecus
 from .ecus.base import ECUProfile, format_codric, format_iso
 from .models import (
@@ -989,6 +995,139 @@ def cmd_shell(args: argparse.Namespace) -> int:
     return 0
 
 
+def print_airbag_info(info: AirbagConnectionInfo) -> None:
+    print(f"Port:        {info.port or '(simulation)'}")
+    print(f"Protocol:    {info.protocol.upper()} @ {info.baud} baud")
+    print(f"Init byte:   0x{info.wire_byte:02X}")
+    print(f"ISO keyword: {' '.join(f'{b:02X}' for b in info.keyword)}")
+    if info.id_strings:
+        print("ECU IDs:")
+        for line in info.id_strings:
+            print(f"  {line}")
+    elif info.raw_id_blocks:
+        print("ECU ID blocks (raw hex):")
+        for blk in info.raw_id_blocks:
+            print(f"  {blk.hex(' ').upper()}")
+    else:
+        print("ECU IDs:     (none received)")
+    if info.simulation:
+        print("Mode:        SIMULATION (read-only)")
+
+
+def print_airbag_faults(report: AirbagFaultReport) -> None:
+    print_airbag_info(report.info)
+    print()
+    if not report.groups:
+        print("Stored fault bytes: none (0 bytes returned by 0x07 ReadTroubleCodes).")
+        return
+    print(f"Raw fault payload ({len(report.raw_payload)} bytes): {report.raw_payload.hex(' ').upper()}")
+    print(f"Fault groups ({len(report.groups)}):")
+    for group in report.groups:
+        suffix = "" if len(group.raw) == 5 else f" ({len(group.raw)} bytes)"
+        print(f"  [{group.index}] {group.hex}{suffix}")
+
+
+def _airbag_attempt_printer(quiet: bool) -> Callable[[str, int, int, int, int], None] | None:
+    if quiet:
+        return None
+
+    def _on_attempt(protocol: str, baud: int, wire_byte: int, idx: int, total: int) -> None:
+        eprint(
+            f"Probing Airbag ECU ({idx}/{total}): {protocol.upper()} @ {baud} baud, "
+            f"5-baud init byte 0x{wire_byte:02X}..."
+        )
+
+    return _on_attempt
+
+
+def _print_airbag_hardware_notice(args: argparse.Namespace) -> None:
+    if args.sim or args.json:
+        return
+    eprint(
+        "Read-only Airbag scan: connect the 3-pin adapter to the cabin Airbag plug "
+        "(White/Red + Black/Violet), supply +12 V/ground on the adapter clips, "
+        "and set ignition ON (MAR), engine OFF."
+    )
+
+
+def cmd_airbag_info(args: argparse.Namespace) -> int:
+    _print_airbag_hardware_notice(args)
+    info = read_airbag_info(
+        port=args.port,
+        protocol=args.protocol,
+        baud=args.baud,
+        addr=args.addr,
+        simulate=bool(args.sim),
+        record_dir=args.record,
+        on_attempt=_airbag_attempt_printer(quiet=bool(args.json or args.sim)),
+    )
+    if args.json:
+        print(json.dumps(info.to_dict(), indent=2))
+    else:
+        print_airbag_info(info)
+    return 0
+
+
+def cmd_airbag_faults(args: argparse.Namespace) -> int:
+    _print_airbag_hardware_notice(args)
+    report = read_airbag_faults(
+        port=args.port,
+        protocol=args.protocol,
+        baud=args.baud,
+        addr=args.addr,
+        simulate=bool(args.sim),
+        record_dir=args.record,
+        on_attempt=_airbag_attempt_printer(quiet=bool(args.json or args.sim)),
+    )
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print_airbag_faults(report)
+    return 0
+
+
+def _add_airbag_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--port", "-p",
+        default=argparse.SUPPRESS,
+        help="serial port (default: auto-detect /dev/serial/by-id or /dev/ttyUSB*)",
+    )
+    parser.add_argument(
+        "--protocol",
+        choices=("auto", "fiat9141", "kwp71"),
+        default="auto",
+        help="Airbag protocol: auto (default), fiat9141, or kwp71",
+    )
+    parser.add_argument(
+        "--baud",
+        type=int,
+        default=None,
+        help="baud rate override (default: 4800 for FIAT-9141/KWP-71)",
+    )
+    parser.add_argument(
+        "--addr",
+        type=parse_hex_byte,
+        default=None,
+        metavar="HEX",
+        help="5-baud slow-init wire byte override (e.g. 0x80 or 0x00)",
+    )
+    parser.add_argument(
+        "--sim",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="run in offline simulation mode without connecting to a car",
+    )
+    parser.add_argument(
+        "--record",
+        nargs="?",
+        const="sessions",
+        default=argparse.SUPPRESS,
+        metavar="DIR",
+        help="record session.json and wire.jsonl (default dir: ./sessions)",
+    )
+    parser.add_argument("--json", action="store_true", help="output JSON")
+
+
 def _add_conn_args(parser: argparse.ArgumentParser, is_top_level: bool = False) -> None:
     d = (lambda val: val) if is_top_level else (lambda _val: argparse.SUPPRESS)
     parser.add_argument(
@@ -1140,6 +1279,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_shell = sub.add_parser("shell", help="open an interactive diagnostic session")
     _add_conn_args(p_shell)
     p_shell.set_defaults(func=cmd_shell)
+
+    p_airbag = sub.add_parser(
+        "airbag",
+        help="read-only FIAT-9141 / KWP-71 Airbag ECU diagnostics (cabin 3-pin plug)",
+    )
+    airbag_sub = p_airbag.add_subparsers(dest="airbag_command", required=True)
+
+    p_ab_info = airbag_sub.add_parser(
+        "info",
+        help="read Airbag ECU ISO keyword and identification strings (read-only)",
+    )
+    _add_airbag_args(p_ab_info)
+    p_ab_info.set_defaults(func=cmd_airbag_info)
+
+    p_ab_faults = airbag_sub.add_parser(
+        "faults",
+        help="read Airbag ECU identity and stored fault bytes via 0x07 (read-only)",
+    )
+    _add_airbag_args(p_ab_faults)
+    p_ab_faults.set_defaults(func=cmd_airbag_faults)
 
     return parser
 
