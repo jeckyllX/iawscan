@@ -212,6 +212,35 @@ def describe_ports(sys_class_tty: str = "/sys/class/tty") -> list[PortInfo]:
     return rows
 
 
+def resolve_port(requested: str | None = None) -> str:
+    """Return the requested serial port, or auto-detect a single USB serial port."""
+    if requested:
+        return requested
+    ports = find_ports()
+    if not ports:
+        raise PortError(
+            "No USB serial cable found. Plug in the KKL cable and check it appears, "
+            "or pass --port explicitly."
+        )
+    if len(ports) == 1:
+        return ports[0]
+    listing = "\n  ".join(ports)
+    raise PortError("Multiple serial ports found:\n  " + listing + "\nChoose one with --port.")
+
+
+def deassert_modem_lines(ser: serial.Serial) -> None:
+    """Deassert DTR and RTS so KKL cables do not drive the L-line active.
+
+    Pseudo-terminals reject modem-control ioctls; ignore EINVAL and ENOTTY.
+    """
+    for attr in ("dtr", "rts"):
+        try:
+            setattr(ser, attr, False)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOTTY):
+                raise
+
+
 class KLineInterface:
     """Thin wrapper around pyserial for the KKL cable's serial port."""
 
@@ -236,13 +265,7 @@ class KLineInterface:
                 dsrdtr=False,
             )
             # Match IAW Scan serial settings: DTR and RTS off.
-            # Pseudo-terminals reject modem-control ioctls; ignore EINVAL/ENOTTY.
-            for attr in ("dtr", "rts"):
-                try:
-                    setattr(self.ser, attr, False)
-                except OSError as exc:
-                    if exc.errno not in (errno.EINVAL, errno.ENOTTY):
-                        raise
+            deassert_modem_lines(self.ser)
         except serial.SerialException as exc:
             raise PortError(_port_error_message(self.port, exc)) from exc
 

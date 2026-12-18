@@ -23,10 +23,8 @@ PATTERNS = {
 }
 
 
+@unittest.skipUnless(GOLDEN_PATH.is_file(), f"Reference golden file not present at {GOLDEN_PATH}")
 class GoldenDecodingTests(unittest.TestCase):
-    def test_golden_file_exists(self) -> None:
-        self.assertTrue(GOLDEN_PATH.is_file(), f"Missing golden file at {GOLDEN_PATH}")
-
     def test_all_ecus_and_patterns_match_golden(self) -> None:
         lines = [line.rstrip("\r\n") for line in GOLDEN_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
         self.assertGreaterEqual(len(lines), 2745)

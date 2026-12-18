@@ -49,6 +49,7 @@ from .protocol import (
     poll_requests,
     read_codric_default,
     read_iso_default,
+    resolve_port,
     wait_for_iso_sync,
 )
 from .recorder import SessionEventTypes, SessionRecorder
@@ -395,19 +396,31 @@ class DiagnosticsSession:
 
         engine_running: bool | None = None
         battery_v: float | None = None
-        keys = [k for k in ("engine_running", "battery") if self.ecu.get_parameter(k) is not None]
+        keys = [k for k in ("engine_running", "rpm", "battery") if self.ecu.get_parameter(k) is not None]
         if keys and (self.is_simulation or self.info.identified):
             live = self.read_live_values(keys)
             by_key = {v.key: v.value for v in live.values}
 
             raw_running = by_key.get("engine_running")
+            rpm = by_key.get("rpm")
             engine_running = None if raw_running is None else bool(raw_running)
+            if rpm is not None:
+                if engine_running is None:
+                    engine_running = rpm > 0
+                elif rpm > 0 and not engine_running:
+                    engine_running = True
             battery_v = by_key.get("battery")
 
             if require_engine_stopped and engine_running is True:
-                blockers.append(
-                    "Engine is currently running; turn the engine OFF with ignition ON (MAR) before writing or running tests."
-                )
+                if raw_running is None and rpm is not None:
+                    blockers.append(
+                        f"Engine is currently running ({rpm:.0f} RPM); turn the engine OFF "
+                        "with ignition ON (MAR) before writing or running tests."
+                    )
+                else:
+                    blockers.append(
+                        "Engine is currently running; turn the engine OFF with ignition ON (MAR) before writing or running tests."
+                    )
             if battery_v is not None:
                 if battery_v < 11.0:
                     blockers.append(
@@ -660,21 +673,6 @@ class DiagnosticsSession:
         self.close()
 
 
-def _resolve_port_for_connect(port: str | None) -> str:
-    if port:
-        return port
-    ports = find_ports()
-    if not ports:
-        raise PortError(
-            "No USB serial cable found. Plug in the KKL cable and check it appears, "
-            "or pass --port explicitly."
-        )
-    if len(ports) == 1:
-        return ports[0]
-    listing = "\n  ".join(ports)
-    raise PortError("Multiple serial ports found:\n  " + listing + "\nChoose one with --port.")
-
-
 def _open_recorder(
     record_dir: str | os.PathLike[str] | None,
     ecu: ECUProfile,
@@ -737,7 +735,7 @@ def connect(
             recorder=recorder,
         )
 
-    port_name = _resolve_port_for_connect(port)
+    port_name = resolve_port(port)
     iface = KLineInterface(port_name)
     iface.open()
     try:

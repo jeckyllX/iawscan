@@ -11,6 +11,7 @@ import tempfile
 import threading
 import tty
 import unittest
+from unittest.mock import MagicMock, patch
 
 from iawscan.airbag import (
     AirbagRecorder,
@@ -469,12 +470,48 @@ class AirbagSimAndCLITests(unittest.TestCase):
             parsed_faults = json.loads(out_faults.getvalue())
             self.assertEqual(parsed_faults["fault_count_estimate"], 1)
             self.assertEqual(parsed_faults["groups"][0]["raw_hex"], "01 0F 44 00 01")
+            self.assertIsNotNone(parsed_faults["info"]["session_dir"])
 
             dirs = list(os.scandir(tmpdir))
             self.assertEqual(len(dirs), 1)
             session_dir = dirs[0].path
+            self.assertEqual(parsed_faults["info"]["session_dir"], session_dir)
             self.assertTrue(os.path.exists(os.path.join(session_dir, "session.json")))
             self.assertTrue(os.path.exists(os.path.join(session_dir, "wire.jsonl")))
+
+            out_text_rec = io.StringIO()
+            with contextlib.redirect_stdout(out_text_rec):
+                rc = cli_main(["airbag", "info", "--sim", "--record", tmpdir])
+            self.assertEqual(rc, 0)
+            self.assertIn("Recording to:", out_text_rec.getvalue())
+
+    def test_open_port_deasserts_dtr_and_rts(self) -> None:
+        fake_ser = MagicMock()
+        fake_ser.dtr = True
+        fake_ser.rts = True
+        with patch("iawscan.fiat9141.serial.Serial", return_value=fake_ser):
+            client = BlockExchangeClient(port="/dev/ttyUSB0", config=FIAT9141_CONFIG)
+            client._open_port()
+        self.assertFalse(fake_ser.dtr)
+        self.assertFalse(fake_ser.rts)
+
+    def test_auto_probe_continues_after_checksum_error(self) -> None:
+        attempts: list[tuple[str, int, int]] = []
+
+        def _fake_connect(self: BlockExchangeClient, wire_byte: int, **_kw) -> tuple[int, ...]:
+            attempts.append((self.config.name, self.baud, wire_byte))
+            if len(attempts) == 1:
+                raise BlockChecksumError("wrong protocol framing on first probe")
+            self._connected = True
+            return (0x55, 0x8F, 0xC6, 0x01, 0x02, 0x03)[: self.config.iso_keyword_len]
+
+        with patch("iawscan.airbag.resolve_port", return_value="/dev/ttyUSB0"), patch.object(
+            BlockExchangeClient, "connect", _fake_connect
+        ), patch.object(BlockExchangeClient, "disconnect", return_value=None):
+            info = read_airbag_info(protocol="auto", wait_between_probes=False)
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(info.protocol, "fiat9141")
+        self.assertEqual(info.wire_byte, 0x00)
 
         out_text = io.StringIO()
         with contextlib.redirect_stdout(out_text):

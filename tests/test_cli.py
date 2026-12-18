@@ -157,6 +157,52 @@ class CLITests(unittest.TestCase):
             self.assertIn("incompatible", err.lower())
             self.assertNotIn(0x84, fake.requests)
 
+    def test_iaw04k_rpm_blocks_write_when_engine_running(self) -> None:
+        from tests.test_pty_protocol import FakeECU
+
+        with FakeECU("iaw04k") as fake:
+            fake.values[0x0A] = 215  # ~13.5 V
+            # dec_periode(30_000_000): 30000 -> 1000 RPM
+            fake.values[0x01] = 0x75
+            fake.values[0x02] = 0x30
+            fake.values[0x0F] = 0x01
+
+            code, _, err = _run_cli(["clear", "--port", fake.port_name, "--ecu", "iaw04k", "--wait", "0", "--yes"])
+            self.assertEqual(code, 1)
+            self.assertIn("1000 rpm", err.lower())
+            self.assertNotIn(0x86, fake.requests)
+
+            # Engine stopped (0x0000 -> 0 RPM) allows clear.
+            fake.values[0x01] = 0x00
+            fake.values[0x02] = 0x00
+            code, out, _ = _run_cli(["clear", "--port", fake.port_name, "--ecu", "iaw04k", "--wait", "0", "--yes", "--json"])
+            self.assertEqual(code, 0)
+            self.assertTrue(json.loads(out)["cleared"])
+            self.assertIn(0x86, fake.requests)
+
+    def test_auto_ecu_enforces_exact_key_confirmation_for_hazardous_test(self) -> None:
+        from unittest.mock import patch
+        from tests.test_pty_protocol import FakeECU
+
+        class _TtyStringIO(io.StringIO):
+            def isatty(self) -> bool:
+                return True
+
+        with FakeECU("iaw04k") as fake:
+            fake.announce_iso_after_open = True
+            fake.values[0x0A] = 215
+            fake.values[0x01] = 0x00
+            fake.values[0x02] = 0x00
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with patch("sys.stdin", _TtyStringIO("yes\n")), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = cli.main(["test", "injector1", "--port", fake.port_name, "--ecu", "auto", "--wait", "1"])
+            self.assertEqual(code, 1)
+            self.assertIn("WARNING:", stderr.getvalue())
+            self.assertIn("Cancelled.", stdout.getvalue())
+            self.assertNotIn(0x8C, fake.requests)
+
     def test_cli_raw_blocks_high_bytes_without_unsafe(self) -> None:
         code, _, err = _run_cli(["--sim", "raw", "AA"])
         self.assertEqual(code, 2)

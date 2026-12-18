@@ -31,7 +31,7 @@ from .fiat9141 import (
     checksum8,
     parse_block,
 )
-from .protocol import PortError, find_ports
+from .protocol import resolve_port
 from .recorder import _unique_directory, format_utc
 
 # Standard FIAT-9141 fault records are 5 bytes per stored code (libiceblock KWP71.cpp).
@@ -81,6 +81,7 @@ class AirbagConnectionInfo:
     raw_id_blocks: tuple[bytes, ...]
     simulation: bool = False
     port: str | None = None
+    session_dir: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -92,6 +93,7 @@ class AirbagConnectionInfo:
             "raw_id_blocks": [b.hex(" ").upper() for b in self.raw_id_blocks],
             "simulation": self.simulation,
             "port": None if self.simulation else self.port,
+            "session_dir": self.session_dir,
         }
 
 
@@ -373,21 +375,6 @@ class _SimulatedBlockSerial:
         return len(data)
 
 
-def _resolve_airbag_port(requested: str | None) -> str:
-    if requested:
-        return requested
-    ports = find_ports()
-    if not ports:
-        raise PortError(
-            "No USB serial cable found. Plug in the KKL cable and check it appears, "
-            "or pass --port explicitly."
-        )
-    if len(ports) == 1:
-        return ports[0]
-    listing = "\n  ".join(ports)
-    raise PortError("Multiple serial ports found:\n  " + listing + "\nChoose one with --port.")
-
-
 def build_probe_plan(
     protocol: str = "auto",
     baud: int | None = None,
@@ -435,7 +422,7 @@ def _run_read_only_airbag(
     wait_between_probes: bool = True,
 ) -> tuple[AirbagConnectionInfo, AirbagFaultReport | None]:
     plan = build_probe_plan(protocol=protocol, baud=baud, addr=addr)
-    resolved_port = None if simulate else _resolve_airbag_port(port)
+    resolved_port = None if simulate else resolve_port(port)
 
     recorder: AirbagRecorder | None = None
     if record_dir is not None:
@@ -470,7 +457,14 @@ def _run_read_only_airbag(
                 on_wire=recorder.record_wire if recorder is not None else None,
             )
             try:
-                keyword = client.connect(wire_byte)
+                try:
+                    keyword = client.connect(wire_byte)
+                except Fiat9141Error as exc:
+                    errors.append(f"{cfg.name}@{use_baud} addr=0x{wire_byte:02X}: {exc}")
+                    if wait_between_probes and idx < total:
+                        time.sleep(cfg.reconnect_wait_s)
+                    continue
+
                 info = AirbagConnectionInfo(
                     protocol=cfg.name,
                     baud=use_baud,
@@ -480,6 +474,7 @@ def _run_read_only_airbag(
                     raw_id_blocks=tuple(blk.raw for blk in client.id_blocks),
                     simulation=simulate,
                     port=resolved_port,
+                    session_dir=str(recorder.directory) if recorder is not None else None,
                 )
                 fault_report: AirbagFaultReport | None = None
                 if read_faults:
@@ -495,10 +490,6 @@ def _run_read_only_airbag(
                         fault_report.to_dict() if fault_report is not None else info.to_dict()
                     )
                 return info, fault_report
-            except SlowInitTimeoutError as exc:
-                errors.append(f"{cfg.name}@{use_baud} addr=0x{wire_byte:02X}: {exc}")
-                if wait_between_probes and idx < total:
-                    time.sleep(cfg.reconnect_wait_s)
             finally:
                 client.disconnect()
 

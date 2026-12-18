@@ -17,7 +17,7 @@ from typing import Any, Callable
 
 import serial
 
-from .protocol import IAWScanError, PortError
+from .protocol import IAWScanError, PortError, deassert_modem_lines
 
 BLOCK_REQUEST_ID = 0x00
 BLOCK_DISCONNECT = 0x06
@@ -325,6 +325,7 @@ class BlockExchangeClient:
                 rtscts=False,
                 dsrdtr=False,
             )
+            deassert_modem_lines(self._ser)
             self._ser.reset_input_buffer()
             self._ser.reset_output_buffer()
         except serial.SerialException as exc:

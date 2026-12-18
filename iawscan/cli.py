@@ -33,7 +33,7 @@ from .protocol import (
     IAWScanError,
     PortError,
     describe_ports,
-    find_ports,
+    resolve_port,
     test_cable,
 )
 from .session import DiagnosticsSession, connect
@@ -45,21 +45,6 @@ def eprint(*args: Any, **kwargs: Any) -> None:
 
 def hex_list(values: tuple[int, ...] | list[int]) -> list[str]:
     return [f"0x{value:02X}" for value in values]
-
-
-def resolve_port(requested: str | None) -> str:
-    if requested:
-        return requested
-    ports = find_ports()
-    if not ports:
-        raise PortError(
-            "No USB serial cable found. Plug in the KKL cable and check it appears, "
-            "or pass --port explicitly."
-        )
-    if len(ports) == 1:
-        return ports[0]
-    listing = "\n  ".join(ports)
-    raise PortError("Multiple serial ports found:\n  " + listing + "\nChoose one with --port.")
 
 
 def open_session(args: argparse.Namespace) -> DiagnosticsSession:
@@ -608,30 +593,24 @@ def cmd_tests(args: argparse.Namespace) -> int:
 
 
 def cmd_test(args: argparse.Namespace) -> int:
-    profile = _offline_profile(args.ecu)
-    test = profile.get_test(args.name)
-    if test is None and args.ecu.strip().lower() != "auto":
-        valid = ", ".join(t.key for t in profile.active_tests) or "(none)"
-        raise ValueError(f"Unknown test {args.name!r} for {profile.name}. Available: {valid}")
+    auto_mode = args.ecu.strip().lower() == "auto"
+    if not auto_mode:
+        profile = _offline_profile(args.ecu)
+        if profile.get_test(args.name) is None:
+            valid = ", ".join(t.key for t in profile.active_tests) or "(none)"
+            raise ValueError(f"Unknown test {args.name!r} for {profile.name}. Available: {valid}")
 
-    if not args.sim and not args.yes:
-        confirm_word = None
-        if test is not None:
-            if test.warning:
-                eprint(f"WARNING: {test.warning}")
-            state = "engine RUNNING" if test.engine_running else "ignition ON and engine STOPPED"
-            prompt = f"Run actuator test '{test.name}' (max {test.timeout_s}s; ensure {state})?"
-            if test.dangerous:
-                confirm_word = test.key
-        else:
-            prompt = f"Run actuator test '{args.name}'?"
-        if not _confirm(prompt, skip=False, confirm_word=confirm_word):
-            print("Cancelled.")
-            return 1
+    if not args.sim and not args.yes and not sys.stdin.isatty():
+        eprint("Refusing write/active operation without --yes when stdin is not a terminal.")
+        return 1
 
     with open_session(args) as session:
         resolved_test = session.ecu.get_test(args.name)
-        req_stopped = True if resolved_test is None else (not resolved_test.engine_running)
+        if resolved_test is None:
+            valid = ", ".join(t.key for t in session.ecu.active_tests) or "(none)"
+            raise ValueError(f"Unknown test {args.name!r} for {session.ecu.name}. Available: {valid}")
+
+        req_stopped = not resolved_test.engine_running
         if not _check_real_write_preconditions(
             session,
             require_engine_stopped=req_stopped,
@@ -639,7 +618,18 @@ def cmd_test(args: argparse.Namespace) -> int:
             json_mode=bool(args.json),
         ):
             return 1
-        res: ActiveResult = session.run_test(args.name)
+
+        if not args.sim and not args.yes:
+            if resolved_test.warning:
+                eprint(f"WARNING: {resolved_test.warning}")
+            state = "engine RUNNING" if resolved_test.engine_running else "ignition ON and engine STOPPED"
+            prompt = f"Run actuator test '{resolved_test.name}' (max {resolved_test.timeout_s}s; ensure {state})?"
+            confirm_word = resolved_test.key if resolved_test.dangerous else None
+            if not _confirm(prompt, skip=False, confirm_word=confirm_word):
+                print("Cancelled.")
+                return 1
+
+        res: ActiveResult = session.run_test(resolved_test)
         if args.json:
             print(
                 json.dumps(
@@ -717,14 +707,14 @@ def _interactive_onebyte(adj_name: str, initial: int, apply_fn: Callable[[int], 
 
 
 def cmd_adjust(args: argparse.Namespace) -> int:
-    profile = _offline_profile(args.ecu)
-    adj = profile.get_adjustment(args.name)
-    if adj is None and args.ecu.strip().lower() != "auto":
-        valid = ", ".join(a.key for a in profile.adjustments) or "(none)"
-        raise ValueError(f"Unknown adjustment {args.name!r} for {profile.name}. Available: {valid}")
-
-    if adj is not None and adj.kind == "onebyte" and args.value is None:
-        if not sys.stdin.isatty():
+    auto_mode = args.ecu.strip().lower() == "auto"
+    if not auto_mode:
+        profile = _offline_profile(args.ecu)
+        adj = profile.get_adjustment(args.name)
+        if adj is None:
+            valid = ", ".join(a.key for a in profile.adjustments) or "(none)"
+            raise ValueError(f"Unknown adjustment {args.name!r} for {profile.name}. Available: {valid}")
+        if adj.kind == "onebyte" and args.value is None and not sys.stdin.isatty():
             eprint(f"Adjustment {adj.key!r} is 'onebyte' and requires --value 0..255 when stdin is not a terminal.")
             return 2
 
@@ -732,16 +722,20 @@ def cmd_adjust(args: argparse.Namespace) -> int:
         eprint("--value must be between 0 and 255.")
         return 2
 
-    if not args.sim and not args.yes:
-        desc = adj.name if adj is not None else args.name
-        confirm_word = adj.key if (adj is not None and adj.dangerous) else None
-        if adj is not None and adj.warning:
-            eprint(f"WARNING: {adj.warning}")
-        if not _confirm(f"Run ECU adjustment '{desc}' (ensure ignition ON, engine STOPPED)?", skip=False, confirm_word=confirm_word):
-            print("Cancelled.")
-            return 1
+    if not args.sim and not args.yes and not sys.stdin.isatty():
+        eprint("Refusing write/active operation without --yes when stdin is not a terminal.")
+        return 1
 
     with open_session(args) as session:
+        resolved_adj = session.ecu.get_adjustment(args.name)
+        if resolved_adj is None:
+            valid = ", ".join(a.key for a in session.ecu.adjustments) or "(none)"
+            raise ValueError(f"Unknown adjustment {args.name!r} for {session.ecu.name}. Available: {valid}")
+
+        if resolved_adj.kind == "onebyte" and args.value is None and not sys.stdin.isatty():
+            eprint(f"Adjustment {resolved_adj.key!r} is 'onebyte' and requires --value 0..255 when stdin is not a terminal.")
+            return 2
+
         if not _check_real_write_preconditions(
             session,
             require_engine_stopped=True,
@@ -749,11 +743,19 @@ def cmd_adjust(args: argparse.Namespace) -> int:
             json_mode=bool(args.json),
         ):
             return 1
-        resolved_adj = session.ecu.get_adjustment(args.name)
+
+        if not args.sim and not args.yes:
+            confirm_word = resolved_adj.key if resolved_adj.dangerous else None
+            if resolved_adj.warning:
+                eprint(f"WARNING: {resolved_adj.warning}")
+            if not _confirm(f"Run ECU adjustment '{resolved_adj.name}' (ensure ignition ON, engine STOPPED)?", skip=False, confirm_word=confirm_word):
+                print("Cancelled.")
+                return 1
+
         callback = None
-        if resolved_adj is not None and resolved_adj.kind == "onebyte" and args.value is None:
+        if resolved_adj.kind == "onebyte" and args.value is None:
             callback = lambda initial, apply_fn: _interactive_onebyte(resolved_adj.name, initial, apply_fn)
-        res = session.run_adjustment(args.name, value=args.value, onebyte_callback=callback)
+        res = session.run_adjustment(resolved_adj, value=args.value, onebyte_callback=callback)
         if args.json:
             print(
                 json.dumps(
@@ -1010,6 +1012,8 @@ def print_airbag_info(info: AirbagConnectionInfo) -> None:
             print(f"  {blk.hex(' ').upper()}")
     else:
         print("ECU IDs:     (none received)")
+    if info.session_dir:
+        print(f"Recording to: {info.session_dir}")
     if info.simulation:
         print("Mode:        SIMULATION (read-only)")
 
