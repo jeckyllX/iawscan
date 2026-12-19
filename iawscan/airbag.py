@@ -16,6 +16,12 @@ from pathlib import Path
 import time
 from typing import Any, Callable, Sequence
 
+from .allied1f import (
+    ALLIED1F_DEFAULT_ADDR,
+    ALLIED1F_DEFAULT_BAUD,
+    ALLIED1F_PROTOCOL_NAME,
+    Allied1FClient,
+)
 from .fiat9141 import (
     BLOCK_DISCONNECT,
     BLOCK_EMPTY_ACK,
@@ -400,8 +406,11 @@ def build_probe_plan(
                 candidates.append((cfg, use_b, use_a))
         return candidates
 
+    if proto_key == ALLIED1F_PROTOCOL_NAME:
+        return []
+
     if proto_key not in PROTOCOLS_BY_NAME:
-        valid = ", ".join(["auto", *sorted(PROTOCOLS_BY_NAME)])
+        valid = ", ".join(["auto", ALLIED1F_PROTOCOL_NAME, *sorted(PROTOCOLS_BY_NAME)])
         raise ValueError(f"Unknown Airbag protocol {protocol!r}. Valid options: {valid}.")
 
     cfg = PROTOCOLS_BY_NAME[proto_key]
@@ -423,6 +432,7 @@ def _run_read_only_airbag(
     wait_between_probes: bool = True,
 ) -> tuple[AirbagConnectionInfo, AirbagFaultReport | None]:
     plan = build_probe_plan(protocol=protocol, baud=baud, addr=addr)
+    proto_key = protocol.strip().lower()
     resolved_port = None if simulate else resolve_port(port)
 
     recorder: AirbagRecorder | None = None
@@ -436,6 +446,50 @@ def _run_read_only_airbag(
 
     errors: list[str] = []
     try:
+        # When explicitly requested (or in auto info mode on real hardware), try
+        # Allied Signal Airbag (1F) read-only ID handshake (1200 baud, no ~K2 ACK).
+        if not simulate and (proto_key == ALLIED1F_PROTOCOL_NAME or (proto_key == "auto" and not read_faults)):
+            use_baud = baud if baud is not None else ALLIED1F_DEFAULT_BAUD
+            use_addr = addr if addr is not None else ALLIED1F_DEFAULT_ADDR
+            if on_attempt is not None:
+                on_attempt(ALLIED1F_PROTOCOL_NAME, use_baud, use_addr, 1, 1 + len(plan))
+            allied = Allied1FClient(
+                port=resolved_port,
+                baud=use_baud,
+                on_wire=recorder.record_wire if recorder is not None else None,
+            )
+            try:
+                keyword = allied.connect(use_addr)
+                assert allied.ecu_id is not None
+                info = AirbagConnectionInfo(
+                    protocol=ALLIED1F_PROTOCOL_NAME,
+                    baud=use_baud,
+                    wire_byte=use_addr,
+                    keyword=keyword,
+                    id_strings=(
+                        f"P/N {allied.ecu_id.fiat_part_number}",
+                        f"Serial {allied.ecu_id.serial}",
+                        f"Date {allied.ecu_id.date}",
+                    ),
+                    raw_id_blocks=(allied.ecu_id.raw,),
+                    simulation=False,
+                    port=resolved_port,
+                    session_dir=str(recorder.directory) if recorder is not None else None,
+                )
+                if recorder is not None:
+                    recorder.set_result(info.to_dict())
+                return info, None
+            except Fiat9141Error as exc:
+                errors.append(f"{ALLIED1F_PROTOCOL_NAME}@{use_baud} addr=0x{use_addr:02X}: {exc}")
+                if proto_key == ALLIED1F_PROTOCOL_NAME:
+                    raise SlowInitTimeoutError(
+                        f"Allied Signal Airbag (1F) did not respond ({exc})."
+                    ) from exc
+                if wait_between_probes and plan:
+                    time.sleep(2.5)
+            finally:
+                allied.close()
+
         attempts = [plan[0]] if simulate else plan
         total = len(attempts)
 

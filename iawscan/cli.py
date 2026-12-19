@@ -1098,9 +1098,9 @@ def _add_airbag_args(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument(
         "--protocol",
-        choices=("auto", "fiat9141", "kwp71"),
+        choices=("auto", "allied1f", "fiat9141", "kwp71"),
         default="auto",
-        help="Airbag protocol: auto (default), fiat9141, or kwp71",
+        help="Airbag protocol: auto (default), allied1f, fiat9141, or kwp71",
     )
     parser.add_argument(
         "--baud",
