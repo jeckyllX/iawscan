@@ -304,7 +304,8 @@ class Fiat9141UnitTests(unittest.TestCase):
     def test_build_probe_plan(self) -> None:
         auto_plan = build_probe_plan("auto")
         self.assertEqual(auto_plan[0], (FIAT9141_CONFIG, 4800, 0x80))
-        self.assertEqual(auto_plan[1], (FIAT9141_CONFIG, 4800, 0x00))
+        self.assertEqual(auto_plan[1], (FIAT9141_CONFIG, 1200, 0x80))
+        self.assertEqual(auto_plan[2], (FIAT9141_CONFIG, 4800, 0x00))
 
         explicit = build_probe_plan("fiat9141", baud=4800, addr=0x80)
         self.assertEqual(explicit, [(FIAT9141_CONFIG, 4800, 0x80)])
@@ -511,7 +512,8 @@ class AirbagSimAndCLITests(unittest.TestCase):
             info = read_airbag_info(protocol="auto", wait_between_probes=False)
         self.assertEqual(len(attempts), 2)
         self.assertEqual(info.protocol, "fiat9141")
-        self.assertEqual(info.wire_byte, 0x00)
+        self.assertEqual(info.baud, 1200)
+        self.assertEqual(info.wire_byte, 0x80)
 
         out_text = io.StringIO()
         with contextlib.redirect_stdout(out_text):

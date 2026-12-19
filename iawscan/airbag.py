@@ -39,6 +39,7 @@ FIAT9141_DTC_GROUP_SIZE = 5
 
 DEFAULT_AUTO_PROBES: tuple[tuple[BlockProtocolConfig, int, int], ...] = (
     (FIAT9141_CONFIG, 4800, 0x80),
+    (FIAT9141_CONFIG, 1200, 0x80),
     (FIAT9141_CONFIG, 4800, 0x00),
     (KWP71_CONFIG, 4800, 0x80),
     (KWP71_CONFIG, 4800, 0x00),

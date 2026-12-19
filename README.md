@@ -117,9 +117,16 @@ Pass `--compat` if a USB-serial adapter drops frames (increases inter-byte polli
 
 `iawscan airbag` implements a strictly read-only `FIAT-9141` and `KWP-71` block-exchange transport (5-baud slow init, ISO keyword handshake, unsolicited ECU ID strings, and `0x07 ReadTroubleCodes`) over the same KKL USB cable and Fiat 3-pin adapter.
 
-- **Physical connection:** Connect the 3-pin adapter to the dedicated cabin Airbag 3-pin plug (2 wires: White/Red K-line and Black/Violet ground), not the engine-bay injection plug. Supply `+12 V` and ground to the adapter clips and turn ignition to **MAR (ON)** with the engine **OFF**.
+- **Physical connection:** Connect the 3-pin adapter to the dedicated cabin Airbag 3-pin plug (yellow sleeve, 2 wires: White/Red K-line and Black/Violet ground; the 3rd pin is blanked). Depending on harness routing, the plug may be tucked on either side of the center tunnel/footwell. Supply `+12 V` and ground to the adapter clips and turn ignition to **MAR (ON)** with the engine **OFF**.
 - **Read-only safety boundary:** The transport only permits passive block titles (`0x00 RequestID`, `0x06 Disconnect`, `0x07 ReadTroubleCodes`, `0x09 Empty ACK`). Erase (`0x05`), memory write, and actuator opcodes are rejected by the transport.
 - **Wire capture:** Pass `--record ./sessions` to save `session.json` and `wire.jsonl` containing the raw 5-baud init byte, ISO keyword bytes, ECU ID blocks, and raw 5-byte fault groups for inspection before attempting any fault-clearing procedure.
+
+## Hardware Verification Status
+
+Verified on real hardware using an FTDI FT232R VAG-COM KKL 409.1 USB cable and a Fiat 3-pin adapter with 12 V battery clips:
+
+- **Engine ECU (`IAW-18FD/1G7`):** Verified `cable-test` (`1200` and `7680` baud echo), `diagnose`, `codes`, `clear --verify` (with a 15 s key-OFF power-latch cycle to clear the stored flag), running-engine `live` capture, and session recording (`session.json`, `events.jsonl`, `data.csv`).
+- **Airbag ECU (`AlliedSignal MY97` / `A7 86`):** Verified 5-baud slow init with true `7O1` odd parity (`0x80` = logical `0x00`) at `1200` baud, returning the 6-byte ISO keyword `55 A7 86 01 15 98` (even-parity `0x00` gets no reply). After sending `~kw[2]` (`0x79`), standard `FIAT-9141` 3-byte read frames (`0x00`, `0x07`, `0x09`) return `05 FA`, so `iawscan airbag` remains read-only until the post-handshake frame format is documented.
 
 ## Safety Guardrails & Hazardous Commands
 
