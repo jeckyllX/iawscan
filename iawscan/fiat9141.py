@@ -416,9 +416,16 @@ class BlockExchangeClient:
 
     def recv_block(self, timeout_s: float = 1.0) -> ReceivedBlock:
         """Receive one variable-length block from the ECU."""
+        block = self._recv_optional(timeout_s)
+        if block is None:
+            raise Fiat9141Error("Timed out waiting for block length byte from ECU.")
+        return block
+
+    def _recv_optional(self, timeout_s: float) -> ReceivedBlock | None:
+        """Receive one block, returning None when no length byte arrives in time."""
         first = self._read_exact(1, timeout_s)
         if len(first) != 1:
-            raise Fiat9141Error("Timed out waiting for block length byte from ECU.")
+            return None
 
         length_byte = first[0]
         if length_byte < (3 if self.config.use_seq_num else 2):
@@ -451,8 +458,25 @@ class BlockExchangeClient:
             self._last_seq = block.seq
         return block
 
-    def connect(self, wire_byte: int, keyword_timeout_s: float = 1.5, block_timeout_s: float = 1.0) -> tuple[int, ...]:
-        """Run 5-baud slow init, ISO keyword ACK, and post-init unsolicited ID collection."""
+    def connect(
+        self,
+        wire_byte: int,
+        keyword_timeout_s: float = 1.5,
+        block_timeout_s: float = 1.0,
+        unsolicited_timeout_s: float = 0.5,
+        request_timeout_s: float = 0.75,
+    ) -> tuple[int, ...]:
+        """Run 5-baud slow init, ISO keyword ACK, and the post-init ID exchange.
+
+        Two ECU behaviours are supported after the keyword ACK:
+
+        * Chatty units send unsolicited ID blocks and end the phase with an
+          Empty ACK (libiceblock-style exchange).
+        * Silent units - for example the Allied MY97 airbag family, whose
+          tester-driven exchange is documented publicly (mOByDiC-2620, Fiat
+          07279 frames) - send nothing until the tester drives the link with
+          the Empty ACK keep-alive and explicit request blocks.
+        """
         self._open_port()
         assert self._ser is not None
         self._connected = False
@@ -480,10 +504,25 @@ class BlockExchangeClient:
             self._write_byte(echo_byte)
             self._trace("tx", bytes((echo_byte,)), "iso_keyword_ack")
 
-        # Collect unsolicited ECU ID blocks until the ECU sends Empty ACK (0x09).
+        first = self._recv_optional(unsolicited_timeout_s)
+        if first is None:
+            # Silent unit: the tester must drive the exchange. Send the Empty
+            # ACK keep-alive, collect any immediate replies, and fall back to
+            # an explicit RequestID when the unit stays quiet. The keyword
+            # exchange itself proved the unit is present, so the session is
+            # connected even if it never volunteers an ID block.
+            self._connected = True
+            self.send_block(BLOCK_EMPTY_ACK)
+            self._collect_id_replies(max_blocks=4, timeout_s=request_timeout_s)
+            if not self.id_blocks:
+                self.send_block(BLOCK_REQUEST_ID)
+                self._collect_id_replies(max_blocks=4, timeout_s=request_timeout_s)
+            return kw
+
+        # Chatty unit: collect unsolicited ID blocks until the ECU sends Empty ACK (0x09).
         max_id_blocks = 32
+        blk = first
         for _ in range(max_id_blocks):
-            blk = self.recv_block(timeout_s=block_timeout_s)
             if blk.title == BLOCK_EMPTY_ACK:
                 self._connected = True
                 return kw
@@ -491,8 +530,27 @@ class BlockExchangeClient:
                 raise BlockNackError(blk.title)
             self.id_blocks.append(blk)
             self.send_block(BLOCK_EMPTY_ACK)
+            blk = self.recv_block(timeout_s=block_timeout_s)
 
         raise Fiat9141Error("ECU sent too many post-init blocks without an Empty ACK (0x09).")
+
+    def _collect_id_replies(self, *, max_blocks: int, timeout_s: float) -> bool:
+        """Collect ECU reply blocks after a tester request, ACKing each one.
+
+        Stops on an Empty ACK terminator or on timeout. Returns True when an
+        Empty ACK was seen.
+        """
+        for _ in range(max_blocks):
+            blk = self._recv_optional(timeout_s)
+            if blk is None:
+                return False
+            if blk.title == BLOCK_EMPTY_ACK:
+                return True
+            if blk.title in (BLOCK_NACK, BLOCK_NOT_SUPPORTED):
+                raise BlockNackError(blk.title)
+            self.id_blocks.append(blk)
+            self.send_block(BLOCK_EMPTY_ACK)
+        return False
 
     def read_trouble_codes(self, block_timeout_s: float = 1.0) -> tuple[bytes, list[ReceivedBlock]]:
         """Send 0x07 ReadTroubleCodes and return concatenated payload and raw blocks."""
@@ -505,7 +563,16 @@ class BlockExchangeClient:
         max_reply_blocks = 64
 
         for _ in range(max_reply_blocks):
-            blk = self.recv_block(timeout_s=block_timeout_s)
+            blk = self._recv_optional(block_timeout_s)
+            if blk is None:
+                if blocks:
+                    # Some units stop transmitting after the final data block
+                    # instead of sending an Empty ACK terminator. Keep what was
+                    # received rather than failing the read.
+                    return bytes(payload), blocks
+                raise Fiat9141Error(
+                    f"ECU sent no reply to ReadTroubleCodes (0x07) within {block_timeout_s:.2f} s."
+                )
             if blk.title == BLOCK_EMPTY_ACK:
                 return bytes(payload), blocks
             if blk.title in (BLOCK_NACK, BLOCK_NOT_SUPPORTED):

@@ -90,6 +90,7 @@ class _PTYBlockECU:
         dtc_payloads: list[bytes],
         dtc_reply_title: int = 0xFC,
         nack_on_dtcs: int | None = None,
+        silent: bool = False,
     ) -> None:
         self.config = config
         self.keyword = keyword
@@ -97,6 +98,7 @@ class _PTYBlockECU:
         self.dtc_payloads = list(dtc_payloads)
         self.dtc_reply_title = dtc_reply_title
         self.nack_on_dtcs = nack_on_dtcs
+        self.silent = silent
 
         self.master_fd, self.slave_fd = os.openpty()
         tty.setraw(self.slave_fd)
@@ -176,6 +178,10 @@ class _PTYBlockECU:
             if ack != expected_ack:
                 raise AssertionError(f"Expected keyword ACK 0x{expected_ack:02X}, got {ack!r}")
 
+            if self.silent:
+                self._run_silent()
+                return
+
             for payload in self.id_payloads:
                 self._send_ecu_block(0xF6, payload)
                 title, _ = self._recv_tester_block()
@@ -210,6 +216,48 @@ class _PTYBlockECU:
                     self._send_ecu_block(BLOCK_NOT_SUPPORTED)
         except Exception as exc:  # pragma: no cover - surfaced in test assertion
             self.error = exc
+
+    def _run_silent(self) -> None:
+        """Silent-unit behaviour: reply only to explicit tester requests.
+
+        Mirrors the publicly documented MY97 airbag exchange: the ECU sends
+        nothing on its own after the keyword ACK; it answers RequestID with
+        InfoString blocks and ReadTroubleCodes with BinaryData blocks (an
+        empty BinaryData block when no events are stored), and it never sends
+        a trailing Empty ACK terminator.
+        """
+        while not self.stop_event.is_set():
+            try:
+                title, _payload = self._recv_tester_block()
+            except TimeoutError:
+                continue
+            if title == BLOCK_DISCONNECT:
+                self.disconnected = True
+                return
+            if title == BLOCK_EMPTY_ACK:
+                continue
+            if title == BLOCK_REQUEST_ID:
+                for payload in self.id_payloads:
+                    self._send_ecu_block(0xF6, payload)
+                    ack_title, _ = self._recv_tester_block()
+                    if ack_title != BLOCK_EMPTY_ACK:
+                        raise AssertionError(
+                            f"Expected Empty ACK after ID block, got 0x{ack_title:02X}"
+                        )
+                continue
+            if title == BLOCK_READ_DTCS:
+                if self.nack_on_dtcs is not None:
+                    self._send_ecu_block(self.nack_on_dtcs)
+                    continue
+                payloads = self.dtc_payloads or [b""]
+                for dtc_payload in payloads:
+                    self._send_ecu_block(self.dtc_reply_title, dtc_payload)
+                    ack_title, _ = self._recv_tester_block()
+                    if ack_title != BLOCK_EMPTY_ACK:
+                        raise AssertionError(
+                            f"Expected Empty ACK after DTC block, got 0x{ack_title:02X}"
+                        )
+                continue
 
 
 class Fiat9141UnitTests(unittest.TestCase):
@@ -440,6 +488,86 @@ class Fiat9141PTYTests(unittest.TestCase):
             ecu.close()
 
         self.assertIsNone(ecu.error)
+
+
+class Fiat9141SilentECUTests(unittest.TestCase):
+    """Silent units that never send unsolicited blocks (Allied MY97 style)."""
+
+    def test_fiat9141_pty_silent_ecu_request_id_and_faults(self) -> None:
+        ecu = _PTYBlockECU(
+            FIAT9141_CONFIG,
+            keyword=bytes((0x55, 0xA7, 0x86, 0x01, 0x15, 0x98)),
+            id_payloads=[b"ALLIED MY97"],
+            dtc_payloads=[bytes((0x0B, 0x47, 0x00, 0x3A, 0xDC))],
+            silent=True,
+        )
+        ecu.start()
+        try:
+            def _trigger(direction: str, _data: bytes, note: str) -> None:
+                if direction == "meta" and note.startswith("slow_init"):
+                    ecu.init_event.set()
+
+            with BlockExchangeClient(
+                port=ecu.slave_name,
+                config=FIAT9141_CONFIG,
+                baud=1200,
+                echo_kline=True,
+                skip_break=True,
+                inter_byte_delay_s=0.0,
+                on_wire=_trigger,
+            ) as client:
+                kw = client.connect(0x80)
+                self.assertEqual(kw, (0x55, 0xA7, 0x86, 0x01, 0x15, 0x98))
+                self.assertTrue(client.is_connected)
+                self.assertEqual(decode_id_strings(client.id_blocks), ("ALLIED MY97",))
+
+                payload, blocks = client.read_trouble_codes()
+                self.assertEqual(len(blocks), 1)
+                self.assertEqual(blocks[0].title, 0xFC)
+                groups = group_dtc_bytes(payload)
+                self.assertEqual(len(groups), 1)
+                self.assertEqual(groups[0].hex, "0B 47 00 3A DC")
+        finally:
+            ecu.close()
+
+        self.assertIsNone(ecu.error)
+        self.assertTrue(ecu.disconnected)
+
+    def test_fiat9141_pty_silent_ecu_no_faults(self) -> None:
+        ecu = _PTYBlockECU(
+            FIAT9141_CONFIG,
+            keyword=bytes((0x55, 0xA7, 0x86, 0x01, 0x15, 0x98)),
+            id_payloads=[],
+            dtc_payloads=[],
+            silent=True,
+        )
+        ecu.start()
+        try:
+            def _trigger(direction: str, _data: bytes, note: str) -> None:
+                if direction == "meta" and note.startswith("slow_init"):
+                    ecu.init_event.set()
+
+            with BlockExchangeClient(
+                port=ecu.slave_name,
+                config=FIAT9141_CONFIG,
+                baud=1200,
+                echo_kline=True,
+                skip_break=True,
+                inter_byte_delay_s=0.0,
+                on_wire=_trigger,
+            ) as client:
+                client.connect(0x80)
+                payload, blocks = client.read_trouble_codes()
+                # No events stored: the unit replies with an empty BinaryData block.
+                self.assertEqual(payload, b"")
+                self.assertEqual(len(blocks), 1)
+                self.assertEqual(blocks[0].title, 0xFC)
+                self.assertEqual(group_dtc_bytes(payload), ())
+        finally:
+            ecu.close()
+
+        self.assertIsNone(ecu.error)
+        self.assertTrue(ecu.disconnected)
 
 
 class AirbagSimAndCLITests(unittest.TestCase):

@@ -11,6 +11,9 @@ sessions/
 # Cloned upstream reference repositories
 reference/
 
+# Third-party vendor data files (proprietary, not redistributable)
+dat/
+
 # Python artifacts
 __pycache__/
 *.py[cod]
