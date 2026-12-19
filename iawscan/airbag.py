@@ -112,15 +112,19 @@ class AirbagFaultReport:
     raw_payload: bytes
     groups: tuple[AirbagDTCGroup, ...]
     raw_blocks: tuple[bytes, ...]
+    decoded_faults: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "info": self.info.to_dict(),
             "fault_count_estimate": len(self.groups),
             "raw_payload_hex": self.raw_payload.hex(" ").upper(),
             "groups": [g.to_dict() for g in self.groups],
             "raw_blocks": [b.hex(" ").upper() for b in self.raw_blocks],
         }
+        if self.decoded_faults is not None:
+            out["decoded_faults"] = self.decoded_faults
+        return out
 
 
 def decode_id_strings(blocks: Sequence[ReceivedBlock | bytes]) -> tuple[str, ...]:
@@ -446,9 +450,9 @@ def _run_read_only_airbag(
 
     errors: list[str] = []
     try:
-        # When explicitly requested (or in auto info mode on real hardware), try
-        # Allied Signal Airbag (1F) read-only ID handshake (1200 baud, no ~K2 ACK).
-        if not simulate and (proto_key == ALLIED1F_PROTOCOL_NAME or (proto_key == "auto" and not read_faults)):
+        # When explicitly requested (or in auto mode on real hardware), try
+        # Allied Signal Airbag (1F) / TRW2 read-only handshake (1200 baud, no ~K2 ACK).
+        if not simulate and (proto_key == ALLIED1F_PROTOCOL_NAME or proto_key == "auto"):
             use_baud = baud if baud is not None else ALLIED1F_DEFAULT_BAUD
             use_addr = addr if addr is not None else ALLIED1F_DEFAULT_ADDR
             if on_attempt is not None:
@@ -476,9 +480,40 @@ def _run_read_only_airbag(
                     port=resolved_port,
                     session_dir=str(recorder.directory) if recorder is not None else None,
                 )
+                fault_report: AirbagFaultReport | None = None
+                if read_faults:
+                    allied_faults = allied.read_fault_report()
+                    raw_regs = bytes((
+                        allied_faults.write_protect,
+                        allied_faults.airbag_fault_code,
+                        allied_faults.defective_index_1,
+                        allied_faults.time_elapsed_1,
+                        allied_faults.pretensioner_fault_code,
+                    ))
+                    groups: list[AirbagDTCGroup] = []
+                    if allied_faults.airbag_fault_code != 0x00:
+                        groups.append(
+                            AirbagDTCGroup(index=1, raw=bytes((0x02, allied_faults.airbag_fault_code)))
+                        )
+                    if allied_faults.pretensioner_fault_code not in (0x00, 0xFF):
+                        groups.append(
+                            AirbagDTCGroup(
+                                index=len(groups) + 1,
+                                raw=bytes((0x0B, allied_faults.pretensioner_fault_code)),
+                            )
+                        )
+                    fault_report = AirbagFaultReport(
+                        info=info,
+                        raw_payload=raw_regs,
+                        groups=tuple(groups),
+                        raw_blocks=(raw_regs,),
+                        decoded_faults=allied_faults.to_dict(),
+                    )
                 if recorder is not None:
-                    recorder.set_result(info.to_dict())
-                return info, None
+                    recorder.set_result(
+                        fault_report.to_dict() if fault_report is not None else info.to_dict()
+                    )
+                return info, fault_report
             except Fiat9141Error as exc:
                 errors.append(f"{ALLIED1F_PROTOCOL_NAME}@{use_baud} addr=0x{use_addr:02X}: {exc}")
                 if proto_key == ALLIED1F_PROTOCOL_NAME:

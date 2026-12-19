@@ -34,7 +34,78 @@ CMD_READ_ID = 0x00
 CMD_READ_BYTE = 0x03
 READ_ONLY_CMDS = frozenset((CMD_READ_ID, CMD_READ_BYTE))
 
+# TRW2 / Allied Signal Airbag (1F) register map (read-only observations).
+# Note: on 46408349 units the 12-byte ID block occupies 0x10..0x1B (mirrored at
+# 0x20..0x2B), so addresses 0x13 and 0x19 belong to the ID block rather than
+# separate fault counters.
+REG_WRITE_PROTECT = 0x01
+REG_AIRBAG_FAULT = 0x02
+REG_DEFECTIVE_INDEX_1 = 0x03
+REG_TIME_ELAPSED_1 = 0x09
+REG_PRETENSIONER_FAULT = 0x0B
+ID_BLOCK_RANGE_PRIMARY = (0x10, 0x1B)
+ID_BLOCK_RANGE_BACKUP = (0x20, 0x2B)
+
+TRW2_FAULT_CODES: dict[int, str] = {
+    0x00: "No error",
+    0x01: "ECU fault",
+    0x02: "Positive signal of ignition circuit (short to battery)",
+    0x03: "Negative signal of ignition circuit (short to ground)",
+    0x04: "Driver side resistance out of tolerance",
+    0x05: "Passenger side resistance out of tolerance",
+    0x06: "Low battery voltage",
+    0x07: "Lamp circuit",
+    0x08: "Crash data present",
+    0x09: "Pretensioner short to battery",
+    0x0A: "Pretensioner short to ground",
+    0x0B: "Pretensioner driver side circuit interrupted",
+    0x0C: "Pretensioner passenger side circuit interrupted",
+    0x0D: "Pretensioner burst",
+}
+
 WireCallback = Callable[[str, bytes, str], None]
+
+
+def decode_trw2_fault(code: int, *, allow_not_fitted: bool = False) -> str:
+    """Return the TRW2 fault description for a single-byte fault register value."""
+    if allow_not_fitted and code == 0xFF:
+        return "No fault / not fitted"
+    return TRW2_FAULT_CODES.get(code, f"Unknown fault code (0x{code:02X})")
+
+
+@dataclass(frozen=True)
+class Allied1FFaultReport:
+    """Read-only fault register snapshot for Allied Signal Airbag (1F) / TRW2."""
+
+    write_protect: int
+    airbag_fault_code: int
+    defective_index_1: int
+    time_elapsed_1: int
+    pretensioner_fault_code: int
+
+    @property
+    def airbag_fault_text(self) -> str:
+        return decode_trw2_fault(self.airbag_fault_code)
+
+    @property
+    def pretensioner_fault_text(self) -> str:
+        return decode_trw2_fault(self.pretensioner_fault_code, allow_not_fitted=True)
+
+    @property
+    def has_fault(self) -> bool:
+        return self.airbag_fault_code != 0x00 or self.pretensioner_fault_code not in (0x00, 0xFF)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "write_protect": f"0x{self.write_protect:02X}",
+            "airbag_fault_code": f"0x{self.airbag_fault_code:02X}",
+            "airbag_fault_text": self.airbag_fault_text,
+            "defective_index_1": f"0x{self.defective_index_1:02X}",
+            "time_elapsed_1": f"0x{self.time_elapsed_1:02X}",
+            "pretensioner_fault_code": f"0x{self.pretensioner_fault_code:02X}",
+            "pretensioner_fault_text": self.pretensioner_fault_text,
+            "has_fault": self.has_fault,
+        }
 
 
 def encode_complement_pair(cmd: int, arg: int) -> bytes:
@@ -240,3 +311,13 @@ class Allied1FClient:
                 f"Invalid Allied 1F read_byte reply for 0x{addr:02X}: {rx.hex(' ').upper()}"
             )
         return rx[2]
+
+    def read_fault_report(self, *, timeout_s: float = 0.35) -> Allied1FFaultReport:
+        """Read the TRW2/Allied-1F fault and status registers (strictly read-only)."""
+        return Allied1FFaultReport(
+            write_protect=self.read_byte(REG_WRITE_PROTECT, timeout_s=timeout_s),
+            airbag_fault_code=self.read_byte(REG_AIRBAG_FAULT, timeout_s=timeout_s),
+            defective_index_1=self.read_byte(REG_DEFECTIVE_INDEX_1, timeout_s=timeout_s),
+            time_elapsed_1=self.read_byte(REG_TIME_ELAPSED_1, timeout_s=timeout_s),
+            pretensioner_fault_code=self.read_byte(REG_PRETENSIONER_FAULT, timeout_s=timeout_s),
+        )

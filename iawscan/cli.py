@@ -1021,6 +1021,14 @@ def print_airbag_info(info: AirbagConnectionInfo) -> None:
 def print_airbag_faults(report: AirbagFaultReport) -> None:
     print_airbag_info(report.info)
     print()
+    if report.decoded_faults is not None:
+        df = report.decoded_faults
+        print(f"Airbag fault (0x02):        {df['airbag_fault_code']} - {df['airbag_fault_text']}")
+        print(f"Pretensioner fault (0x0B):  {df['pretensioner_fault_code']} - {df['pretensioner_fault_text']}")
+        print(f"Defective index 1 (0x03):   {df['defective_index_1']}")
+        print(f"Time elapsed 1 (0x09):      {df['time_elapsed_1']}")
+        print(f"Write protect (0x01):       {df['write_protect']}")
+        return
     if not report.groups:
         print("Stored fault bytes: none (0 bytes returned by 0x07 ReadTroubleCodes).")
         return

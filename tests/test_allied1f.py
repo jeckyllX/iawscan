@@ -8,8 +8,14 @@ from iawscan.allied1f import (
     ALLIED1F_PROTOCOL_NAME,
     CMD_READ_BYTE,
     CMD_READ_ID,
+    REG_AIRBAG_FAULT,
+    REG_DEFECTIVE_INDEX_1,
+    REG_PRETENSIONER_FAULT,
+    REG_TIME_ELAPSED_1,
+    REG_WRITE_PROTECT,
     Allied1FClient,
     decode_allied1f_id,
+    decode_trw2_fault,
     encode_complement_pair,
 )
 from iawscan.fiat9141 import Fiat9141Error
@@ -102,6 +108,41 @@ class Allied1FTests(unittest.TestCase):
         tx_notes = [note for d, _, note in wire if d == "tx"]
         self.assertNotIn("iso_keyword_ack", tx_notes)
         self.assertEqual(ALLIED1F_PROTOCOL_NAME, "allied1f")
+
+    def test_decode_trw2_fault_and_read_fault_report(self) -> None:
+        self.assertEqual(decode_trw2_fault(0x00), "No error")
+        self.assertEqual(decode_trw2_fault(0x04), "Driver side resistance out of tolerance")
+        self.assertEqual(decode_trw2_fault(0xFF, allow_not_fitted=True), "No fault / not fitted")
+        self.assertEqual(decode_trw2_fault(0x99), "Unknown fault code (0x99)")
+
+        ser = _FakeAllied1FSerial(
+            memory={
+                REG_WRITE_PROTECT: 0x00,
+                REG_AIRBAG_FAULT: 0x04,
+                REG_DEFECTIVE_INDEX_1: 0x00,
+                REG_TIME_ELAPSED_1: 0x08,
+                REG_PRETENSIONER_FAULT: 0xFF,
+            }
+        )
+        with Allied1FClient(
+            ser=ser,
+            echo_kline=True,
+            skip_break=True,
+            keyword_delay_s=0.0,
+        ) as client:
+            client.connect(0x80)
+            report = client.read_fault_report()
+
+        self.assertTrue(report.has_fault)
+        self.assertEqual(report.airbag_fault_code, 0x04)
+        self.assertEqual(report.airbag_fault_text, "Driver side resistance out of tolerance")
+        self.assertEqual(report.pretensioner_fault_code, 0xFF)
+        self.assertEqual(report.pretensioner_fault_text, "No fault / not fitted")
+        self.assertEqual(report.time_elapsed_1, 0x08)
+        self.assertEqual(report.write_protect, 0x00)
+        as_dict = report.to_dict()
+        self.assertEqual(as_dict["airbag_fault_code"], "0x04")
+        self.assertTrue(as_dict["has_fault"])
 
 
 if __name__ == "__main__":
