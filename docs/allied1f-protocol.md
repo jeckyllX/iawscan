@@ -90,6 +90,8 @@ Using `tools/allied1f_emu.py` with a local register dump:
 
 ## Tooling
 
+See [`tools/README.md`](../tools/README.md) for build and usage instructions.
+
 - `tools/allied1f_emu.py` — PTY/serial emulator replaying a local JSON register
   dump.
 - `tools/vserial/vserial.c` and `tools/vserial/Makefile` — out-of-tree Linux
