@@ -105,28 +105,41 @@ python3 -m iawscan shell --record ./sessions
 python3 -m iawscan --sim diagnose
 python3 -m iawscan --sim shell
 
-# Read-only Airbag diagnostics (FIAT-9141 / KWP-71, cabin 3-pin plug)
+# Airbag diagnostics (Allied Signal 1F / FIAT-9141 / KWP-71, cabin 3-pin plug)
 python3 -m iawscan airbag info --protocol auto --record ./sessions
 python3 -m iawscan airbag faults --protocol auto --record ./sessions
+python3 -m iawscan airbag faults --protocol allied1f
 python3 -m iawscan airbag faults --sim --json
+
+# Clear Allied Signal Airbag (1F) fault memory (write operation; key ON, engine OFF)
+python3 -m iawscan airbag clear --protocol allied1f --record ./sessions
+python3 -m iawscan airbag clear --protocol allied1f --sim --yes --json
 ```
 
 Pass `--compat` if a USB-serial adapter drops frames (increases inter-byte polling delay from `4 ms` to `20 ms`). Pass `--json` on supported commands for machine-readable output.
 
-## Airbag Diagnostics (Read-Only `FIAT-9141` / `KWP-71`)
+## Airbag Diagnostics (`allied1f`, `FIAT-9141`, `KWP-71`)
 
-`iawscan airbag` implements a strictly read-only `FIAT-9141` and `KWP-71` block-exchange transport (5-baud slow init, ISO keyword handshake, unsolicited ECU ID strings, and `0x07 ReadTroubleCodes`) over the same KKL USB cable and Fiat 3-pin adapter.
+`iawscan airbag` supports three legacy K-line protocols over the same KKL USB cable and Fiat 3-pin adapter:
 
-- **Physical connection:** Connect the 3-pin adapter to the dedicated cabin Airbag 3-pin plug (yellow sleeve, 2 wires: White/Red K-line and Black/Violet ground; the 3rd pin is blanked). Depending on harness routing, the plug may be tucked on either side of the center tunnel/footwell. Supply `+12 V` and ground to the adapter clips and turn ignition to **MAR (ON)** with the engine **OFF**.
-- **Read-only safety boundary:** The transport only permits passive block titles (`0x00 RequestID`, `0x06 Disconnect`, `0x07 ReadTroubleCodes`, `0x09 Empty ACK`). Erase (`0x05`), memory write, and actuator opcodes are rejected by the transport.
-- **Wire capture:** Pass `--record ./sessions` to save `session.json` and `wire.jsonl` containing the raw 5-baud init byte, ISO keyword bytes, ECU ID blocks, and raw 5-byte fault groups for inspection before attempting any fault-clearing procedure.
+- **`allied1f` (Allied Signal Airbag 1F / TRW2 family, `1200` baud `8N1`):** Uses 5-baud slow init (`0x80` = logical `0x00` with `7O1` odd parity), receives the 6-byte ISO keyword without sending a `~kw[2]` ACK, and frames requests as complemented byte pairs:
+  - Identify: `00 FF 0A F5` -> 12-byte BCD date, serial, and Fiat part number.
+  - Read byte: `03 FC <reg> <~reg>` -> `<reg> <~reg> <val> <~val>` (`0x01` write protect, `0x02` airbag fault, `0x03` defective index 1, `0x09` time elapsed 1, `0x0B` pretensioner fault).
+  - Clear errors (write operation, `iawscan airbag clear`): sends the single 4-byte frame `04 FB 04 FB`, logs the raw reply bytes, pauses `0.4 s`, and re-reads the fault registers. Skips sending when `0x02` is already `0x00` unless `--force` is passed.
+- **`fiat9141` / `kwp71` (read-only):** Block-exchange transport supporting only passive block titles (`0x00 RequestID`, `0x06 Disconnect`, `0x07 ReadTroubleCodes`, `0x09 Empty ACK`). Erase (`0x05`), memory write, and actuator opcodes are rejected by the transport.
+
+Safety and connection notes:
+
+- **Physical connection:** Connect the 3-pin adapter to the dedicated cabin Airbag 3-pin plug (yellow sleeve, 2 wires: White/Red K-line and Black/Violet ground; the 3rd pin is blanked). Supply `+12 V` and ground to the adapter clips and turn ignition to **MAR (ON)** with the engine **OFF**.
+- **Write gating:** `CMD_CLEAR_ERRORS` (`0x04`) stays outside `READ_ONLY_CMDS`, so read-only calls (`info`, `faults`) cannot emit it. `airbag clear` requires interactive confirmation (or `--yes`) and refuses non-interactive real-hardware runs without `--yes`.
+- **Wire capture:** Pass `--record ./sessions` to save `session.json` and `wire.jsonl` with raw init, keyword, request, and reply bytes.
 
 ## Hardware Verification Status
 
 Verified on real hardware using an FTDI FT232R VAG-COM KKL 409.1 USB cable and a Fiat 3-pin adapter with 12 V battery clips:
 
 - **Engine ECU (`IAW-18FD/1G7`):** Verified `cable-test` (`1200` and `7680` baud echo), `diagnose`, `codes`, `clear --verify` (with a 15 s key-OFF power-latch cycle to clear the stored flag), running-engine `live` capture, and session recording (`session.json`, `events.jsonl`, `data.csv`).
-- **Airbag ECU (`AlliedSignal MY97` / `A7 86`):** Verified 5-baud slow init with true `7O1` odd parity (`0x80` = logical `0x00`) at `1200` baud, returning the 6-byte ISO keyword `55 A7 86 01 15 98` (even-parity `0x00` gets no reply). After sending `~kw[2]` (`0x79`), standard `FIAT-9141` 3-byte read frames (`0x00`, `0x07`, `0x09`) return `05 FA`, so `iawscan airbag` remains read-only until the post-handshake frame format is documented.
+- **Airbag ECU (`Allied Signal Airbag (1F)` / `46408349`):** Verified `airbag info` and `airbag faults` at `1200` baud (`5-baud 0x80` -> `55 A7 86 01 15 98`, no `0x79` ACK, `00 FF 0A F5` identify, and `03 FC <reg> <~reg>` register reads with TRW2 fault decoding).
 
 ## Safety Guardrails & Hazardous Commands
 
