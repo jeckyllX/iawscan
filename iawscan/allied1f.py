@@ -32,6 +32,18 @@ ALLIED1F_KEYWORD_DELAY_S = 0.017
 
 CMD_READ_ID = 0x00
 CMD_READ_BYTE = 0x03
+# Clear-errors request for Allied Signal Airbag (1F). It is a
+# 4-byte frame [cmd, ~cmd, arg, ~arg] with cmd 0x04 and arg 0x04. Only the
+# request frame itself has been observed; the real ECU's acknowledgement has
+# not, so it stays out of READ_ONLY_CMDS and requires explicit write opt-in.
+CMD_CLEAR_ERRORS = 0x04
+CLEAR_ERRORS_ARG = 0x04
+CLEAR_ERRORS_FRAME = bytes((
+    CMD_CLEAR_ERRORS,
+    CMD_CLEAR_ERRORS ^ 0xFF,
+    CLEAR_ERRORS_ARG,
+    CLEAR_ERRORS_ARG ^ 0xFF,
+))
 READ_ONLY_CMDS = frozenset((CMD_READ_ID, CMD_READ_BYTE))
 
 # TRW2 / Allied Signal Airbag (1F) register map (read-only observations).
@@ -105,6 +117,29 @@ class Allied1FFaultReport:
             "pretensioner_fault_code": f"0x{self.pretensioner_fault_code:02X}",
             "pretensioner_fault_text": self.pretensioner_fault_text,
             "has_fault": self.has_fault,
+        }
+
+
+@dataclass(frozen=True)
+class Allied1FClearResult:
+    """Result of sending the Allied 1F clear-errors frame (04 FB 04 FB)."""
+
+    tx_frame: bytes
+    rx_reply: bytes
+    before: Allied1FFaultReport
+    after: Allied1FFaultReport
+
+    @property
+    def cleared(self) -> bool:
+        return self.after.airbag_fault_code == 0x00
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "cleared": self.cleared,
+            "tx_frame_hex": self.tx_frame.hex(" ").upper(),
+            "rx_reply_hex": self.rx_reply.hex(" ").upper(),
+            "before": self.before.to_dict(),
+            "after": self.after.to_dict(),
         }
 
 
@@ -321,3 +356,26 @@ class Allied1FClient:
             time_elapsed_1=self.read_byte(REG_TIME_ELAPSED_1, timeout_s=timeout_s),
             pretensioner_fault_code=self.read_byte(REG_PRETENSIONER_FAULT, timeout_s=timeout_s),
         )
+
+    def clear_errors(
+        self,
+        *,
+        confirm_write: bool = False,
+        reply_timeout_s: float = 0.6,
+        settle_s: float = 0.4,
+    ) -> bytes:
+        """Send the single 4-byte clear-errors frame (04 FB 04 FB) and return raw reply bytes.
+
+        The real ECU's acknowledgement format has not been verified yet, so this method
+        records and returns whatever bytes arrive without assuming a specific ACK frame.
+        """
+        if not confirm_write:
+            raise ValueError(
+                "Refusing to send Allied 1F clear-errors frame (04 FB 04 FB) without confirm_write=True."
+            )
+        self._send_frame(CLEAR_ERRORS_FRAME, "allied1f_clear_errors")
+        reply = self._read_exact(len(CLEAR_ERRORS_FRAME), reply_timeout_s)
+        self._trace("rx", reply, "allied1f_clear_reply")
+        if settle_s > 0:
+            time.sleep(settle_s)
+        return reply

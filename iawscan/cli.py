@@ -15,6 +15,7 @@ from . import __version__
 from .airbag import (
     AirbagConnectionInfo,
     AirbagFaultReport,
+    clear_airbag_faults,
     read_airbag_faults,
     read_airbag_info,
 )
@@ -1098,6 +1099,100 @@ def cmd_airbag_faults(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_airbag_clear(args: argparse.Namespace) -> int:
+    if not args.sim and not args.yes and not sys.stdin.isatty():
+        eprint("Refusing Airbag clear without --yes when stdin is not a terminal.")
+        return 2
+
+    if not args.sim and not args.json:
+        eprint(
+            "Airbag CLEAR (write operation): connect the 3-pin adapter to the cabin Airbag plug, "
+            "supply +12 V/ground on the adapter clips, and ensure ignition is ON (MAR) and engine is OFF."
+        )
+
+    def _confirm_clear(info: AirbagConnectionInfo, before: Any) -> bool:
+        if not args.json:
+            print_airbag_info(info)
+            print()
+            df = before.to_dict()
+            print(f"Current airbag fault (0x02): {df['airbag_fault_code']} - {df['airbag_fault_text']}")
+            print(f"Write protect (0x01):        {df['write_protect']}")
+            print()
+        return _confirm(
+            "Ensure ignition is ON (MAR) and engine is OFF. Send Allied 1F clear frame (04 FB 04 FB)?",
+            skip=False,
+        )
+
+    info, before, result = clear_airbag_faults(
+        port=args.port,
+        protocol=args.protocol,
+        baud=args.baud,
+        addr=args.addr,
+        simulate=bool(args.sim),
+        force=bool(args.force),
+        confirm_write=bool(args.sim or args.yes),
+        record_dir=args.record,
+        on_attempt=_airbag_attempt_printer(quiet=bool(args.json or args.sim)),
+        confirm_fn=None if (args.sim or args.yes) else _confirm_clear,
+    )
+
+    if result is None:
+        if before.airbag_fault_code == 0x00 and not args.force:
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "cleared": False,
+                            "outcome": "nothing_to_clear",
+                            "info": info.to_dict(),
+                            "before": before.to_dict(),
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print_airbag_info(info)
+                print("\nNo airbag fault stored in register 0x02 (pass --force to send 04 FB 04 FB anyway).")
+            return 0
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "cleared": False,
+                        "outcome": "cancelled",
+                        "info": info.to_dict(),
+                        "before": before.to_dict(),
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            print("Cancelled; no clear frame sent.")
+        return 1
+
+    if args.json:
+        payload = result.to_dict()
+        payload["info"] = info.to_dict()
+        print(json.dumps(payload, indent=2))
+        return 0 if result.cleared else 1
+
+    print_airbag_info(info)
+    print()
+    print(f"Sent clear frame: {result.tx_frame.hex(' ').upper()}")
+    rx_text = result.rx_reply.hex(" ").upper() if result.rx_reply else "(no reply)"
+    print(f"Raw ECU reply:    {rx_text}")
+    print()
+    before_d = result.before.to_dict()
+    after_d = result.after.to_dict()
+    print(f"Before (0x02):    {before_d['airbag_fault_code']} - {before_d['airbag_fault_text']}")
+    print(f"After  (0x02):    {after_d['airbag_fault_code']} - {after_d['airbag_fault_text']}")
+    print(f"After  (0x0B):    {after_d['pretensioner_fault_code']} - {after_d['pretensioner_fault_text']}")
+    print(f"After  (0x01):    {after_d['write_protect']}")
+    print()
+    print("OK: register 0x02 cleared to 0x00." if result.cleared else "Notice: register 0x02 is still non-zero after clear.")
+    return 0 if result.cleared else 1
+
+
 def _add_airbag_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--port", "-p",
@@ -1294,7 +1389,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_airbag = sub.add_parser(
         "airbag",
-        help="read-only FIAT-9141 / KWP-71 Airbag ECU diagnostics (cabin 3-pin plug)",
+        help="Allied 1F / FIAT-9141 / KWP-71 Airbag ECU diagnostics (cabin 3-pin plug)",
     )
     airbag_sub = p_airbag.add_subparsers(dest="airbag_command", required=True)
 
@@ -1307,10 +1402,23 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ab_faults = airbag_sub.add_parser(
         "faults",
-        help="read Airbag ECU identity and stored fault bytes via 0x07 (read-only)",
+        help="read Airbag ECU identity and stored fault bytes (read-only)",
     )
     _add_airbag_args(p_ab_faults)
     p_ab_faults.set_defaults(func=cmd_airbag_faults)
+
+    p_ab_clear = airbag_sub.add_parser(
+        "clear",
+        help="send Allied 1F clear-errors frame 04 FB 04 FB and re-read faults (write operation)",
+    )
+    _add_airbag_args(p_ab_clear)
+    p_ab_clear.set_defaults(protocol="allied1f", func=cmd_airbag_clear)
+    p_ab_clear.add_argument("--yes", "-y", action="store_true", help="skip confirmation prompt")
+    p_ab_clear.add_argument(
+        "--force",
+        action="store_true",
+        help="send 04 FB 04 FB even if register 0x02 currently reads 0x00",
+    )
 
     return parser
 

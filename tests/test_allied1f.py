@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
+import io
+import json
 import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
 
+from iawscan.airbag import clear_airbag_faults
 from iawscan.allied1f import (
     ALLIED1F_PROTOCOL_NAME,
+    CLEAR_ERRORS_FRAME,
+    CMD_CLEAR_ERRORS,
     CMD_READ_BYTE,
     CMD_READ_ID,
     REG_AIRBAG_FAULT,
@@ -18,20 +25,23 @@ from iawscan.allied1f import (
     decode_trw2_fault,
     encode_complement_pair,
 )
+from iawscan.cli import main as cli_main
 from iawscan.fiat9141 import Fiat9141Error
 
 SAMPLE_KEYWORD = bytes((0x55, 0xA7, 0x86, 0x01, 0x15, 0x98))
-SAMPLE_ID = bytes((0x02, 0x03, 0x98, 0x10, 0x20, 0x30, 0x40, 0x00, 0x46, 0x40, 0x83, 0x49))
+SAMPLE_ID = bytes((0x01, 0x01, 0x98, 0x10, 0x20, 0x30, 0x40, 0x00, 0x46, 0x40, 0x83, 0x49))
 
 
 class _FakeAllied1FSerial:
     """In-memory single-wire K-line stub for Allied Signal Airbag (1F)."""
 
-    def __init__(self, memory: dict[int, int] | None = None) -> None:
+    def __init__(self, memory: dict[int, int] | None = None, *, clear_reply: bytes | None = None) -> None:
         self.timeout = 0.05
         self._rx = bytearray(SAMPLE_KEYWORD)
         self._tx = bytearray()
         self._memory = memory or {}
+        self._clear_reply = clear_reply
+        self.sent_frames: list[bytes] = []
 
     def reset_input_buffer(self) -> None:
         pass
@@ -58,7 +68,9 @@ class _FakeAllied1FSerial:
         self._rx.extend(data)
         self._tx.extend(data)
         if len(self._tx) == 4:
-            cmd, cmd_inv, arg, arg_inv = self._tx
+            frame = bytes(self._tx)
+            self.sent_frames.append(frame)
+            cmd, cmd_inv, arg, arg_inv = frame
             self._tx.clear()
             if cmd_inv == (cmd ^ 0xFF) and arg_inv == (arg ^ 0xFF):
                 if cmd == CMD_READ_ID and arg == 0x0A:
@@ -66,6 +78,8 @@ class _FakeAllied1FSerial:
                 elif cmd == CMD_READ_BYTE:
                     val = self._memory.get(arg, 0x00)
                     self._rx.extend((arg, arg ^ 0xFF, val, val ^ 0xFF))
+                elif frame == CLEAR_ERRORS_FRAME and self._clear_reply is not None:
+                    self._rx.extend(self._clear_reply)
         return len(data)
 
 
@@ -79,7 +93,7 @@ class Allied1FTests(unittest.TestCase):
 
     def test_decode_allied1f_id(self) -> None:
         info = decode_allied1f_id(SAMPLE_ID)
-        self.assertEqual(info.date, "02/03/1998")
+        self.assertEqual(info.date, "01/01/1998")
         self.assertEqual(info.serial, "10203040")
         self.assertEqual(info.fiat_part_number, "46408349")
         with self.assertRaises(Fiat9141Error):
@@ -87,7 +101,7 @@ class Allied1FTests(unittest.TestCase):
 
     def test_client_connect_id_and_read_byte(self) -> None:
         wire: list[tuple[str, bytes, str]] = []
-        ser = _FakeAllied1FSerial(memory={0x10: 0x02, 0x18: 0x46, 0xE1: 0xF8})
+        ser = _FakeAllied1FSerial(memory={0x10: 0x01, 0x18: 0x46, 0xE1: 0xF8})
         with Allied1FClient(
             ser=ser,
             echo_kline=True,
@@ -100,7 +114,7 @@ class Allied1FTests(unittest.TestCase):
             self.assertIsNotNone(client.ecu_id)
             assert client.ecu_id is not None
             self.assertEqual(client.ecu_id.fiat_part_number, "46408349")
-            self.assertEqual(client.read_byte(0x10), 0x02)
+            self.assertEqual(client.read_byte(0x10), 0x01)
             self.assertEqual(client.read_byte(0x18), 0x46)
             self.assertEqual(client.read_byte(0xE1), 0xF8)
 
@@ -143,6 +157,60 @@ class Allied1FTests(unittest.TestCase):
         as_dict = report.to_dict()
         self.assertEqual(as_dict["airbag_fault_code"], "0x04")
         self.assertTrue(as_dict["has_fault"])
+
+    def test_clear_errors_requires_confirm_write_and_returns_raw_reply(self) -> None:
+        self.assertEqual(CLEAR_ERRORS_FRAME, bytes((CMD_CLEAR_ERRORS, 0xFB, 0x04, 0xFB)))
+        ser = _FakeAllied1FSerial(clear_reply=bytes((0x05, 0xFA)))
+        with Allied1FClient(
+            ser=ser,
+            echo_kline=True,
+            skip_break=True,
+            keyword_delay_s=0.0,
+        ) as client:
+            client.connect(0x80)
+            with self.assertRaises(ValueError):
+                client.clear_errors()
+            self.assertNotIn(CLEAR_ERRORS_FRAME, ser.sent_frames)
+            reply = client.clear_errors(confirm_write=True, reply_timeout_s=0.05, settle_s=0.0)
+        self.assertEqual(reply, bytes((0x05, 0xFA)))
+        self.assertEqual(ser.sent_frames.count(CLEAR_ERRORS_FRAME), 1)
+
+    def test_clear_airbag_faults_simulation_and_skip_when_clean(self) -> None:
+        info, before, result = clear_airbag_faults(protocol="allied1f", simulate=True)
+        self.assertEqual(info.protocol, ALLIED1F_PROTOCOL_NAME)
+        self.assertEqual(before.airbag_fault_code, 0x04)
+        self.assertIsNotNone(result)
+        assert result is not None
+        self.assertTrue(result.cleared)
+        self.assertEqual(result.tx_frame, CLEAR_ERRORS_FRAME)
+        self.assertEqual(result.rx_reply, CLEAR_ERRORS_FRAME)
+        self.assertEqual(result.after.airbag_fault_code, 0x00)
+
+        _, clean_before, clean_result = clear_airbag_faults(
+            protocol="allied1f",
+            simulate=True,
+            sim_initial_fault=0x00,
+        )
+        self.assertEqual(clean_before.airbag_fault_code, 0x00)
+        self.assertIsNone(clean_result)
+
+        with self.assertRaises(ValueError):
+            clear_airbag_faults(protocol="fiat9141", simulate=True)
+        with self.assertRaises(ValueError):
+            clear_airbag_faults(protocol="allied1f", simulate=False, confirm_write=False)
+
+    def test_cli_airbag_clear_sim_and_noninteractive_refusal(self) -> None:
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cli_main(["airbag", "clear", "--protocol", "allied1f", "--sim", "--yes", "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(buf.getvalue())
+        self.assertTrue(data["cleared"])
+        self.assertEqual(data["tx_frame_hex"], "04 FB 04 FB")
+
+        with patch("sys.stdin.isatty", return_value=False):
+            refused = cli_main(["airbag", "clear", "--protocol", "allied1f"])
+        self.assertEqual(refused, 2)
 
 
 if __name__ == "__main__":

@@ -20,7 +20,15 @@ from .allied1f import (
     ALLIED1F_DEFAULT_ADDR,
     ALLIED1F_DEFAULT_BAUD,
     ALLIED1F_PROTOCOL_NAME,
+    CLEAR_ERRORS_FRAME,
+    CMD_CLEAR_ERRORS,
+    CMD_READ_BYTE,
+    CMD_READ_ID,
+    REG_AIRBAG_FAULT,
+    REG_PRETENSIONER_FAULT,
     Allied1FClient,
+    Allied1FClearResult,
+    Allied1FFaultReport,
 )
 from .fiat9141 import (
     BLOCK_DISCONNECT,
@@ -618,6 +626,174 @@ def read_airbag_info(
         wait_between_probes=wait_between_probes,
     )
     return info
+
+
+class _SimulatedAllied1FSerial:
+    """In-memory single-wire K-line stub for Allied Signal Airbag (1F) simulation."""
+
+    _KEYWORD = bytes((0x55, 0xA7, 0x86, 0x01, 0x15, 0x98))
+    _ID_BLOCK = bytes((0x02, 0x03, 0x98, 0x10, 0x20, 0x30, 0x40, 0x00, 0x46, 0x40, 0x83, 0x49))
+
+    def __init__(self, initial_fault: int = 0x04) -> None:
+        self.timeout: float = 0.05
+        self._rx = bytearray(self._KEYWORD)
+        self._tx = bytearray()
+        self._memory: dict[int, int] = {
+            0x01: 0x00,
+            REG_AIRBAG_FAULT: initial_fault & 0xFF,
+            0x03: 0x00,
+            0x09: 0x01,
+            REG_PRETENSIONER_FAULT: 0xFF,
+        }
+
+    def reset_input_buffer(self) -> None:
+        pass
+
+    def reset_output_buffer(self) -> None:
+        pass
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+    def read(self, size: int = 1) -> bytes:
+        if not self._rx:
+            return b""
+        n = min(size, len(self._rx))
+        out = bytes(self._rx[:n])
+        del self._rx[:n]
+        return out
+
+    def write(self, data: bytes) -> int:
+        # Echo local K-line bytes.
+        self._rx.extend(data)
+        self._tx.extend(data)
+        if len(self._tx) == 4:
+            frame = bytes(self._tx)
+            self._tx.clear()
+            cmd, cmd_inv, arg, arg_inv = frame
+            if cmd_inv == (cmd ^ 0xFF) and arg_inv == (arg ^ 0xFF):
+                if cmd == CMD_READ_ID and arg == 0x0A:
+                    self._rx.extend(self._ID_BLOCK)
+                elif cmd == CMD_READ_BYTE:
+                    val = self._memory.get(arg, 0x00)
+                    self._rx.extend((arg, arg ^ 0xFF, val, val ^ 0xFF))
+                elif frame == CLEAR_ERRORS_FRAME:
+                    self._memory[REG_AIRBAG_FAULT] = 0x00
+                    self._rx.extend(frame)
+        return len(data)
+
+
+def clear_airbag_faults(
+    *,
+    port: str | None = None,
+    protocol: str = ALLIED1F_PROTOCOL_NAME,
+    baud: int | None = None,
+    addr: int | None = None,
+    simulate: bool = False,
+    force: bool = False,
+    confirm_write: bool = False,
+    settle_s: float = 0.4,
+    record_dir: str | os.PathLike[str] | None = None,
+    on_attempt: AttemptCallback | None = None,
+    confirm_fn: Callable[[AirbagConnectionInfo, Allied1FFaultReport], bool] | None = None,
+    sim_initial_fault: int = 0x04,
+) -> tuple[AirbagConnectionInfo, Allied1FFaultReport, Allied1FClearResult | None]:
+    """Connect to Allied Signal Airbag (1F), read faults, and optionally send 04 FB 04 FB.
+
+    Returns ``(info, before_report, clear_result)``. ``clear_result`` is ``None`` when
+    no clear frame was sent (no stored fault without ``force``, or cancelled by ``confirm_fn``).
+    """
+    proto_key = protocol.strip().lower()
+    if proto_key != ALLIED1F_PROTOCOL_NAME:
+        raise ValueError(
+            f"Airbag clear is currently implemented only for {ALLIED1F_PROTOCOL_NAME!r}, "
+            f"got {protocol!r}."
+        )
+    if not simulate and not confirm_write and confirm_fn is None:
+        raise ValueError(
+            "Refusing to clear real Airbag ECU without confirm_write=True or confirm_fn."
+        )
+
+    use_baud = baud if baud is not None else ALLIED1F_DEFAULT_BAUD
+    use_addr = addr if addr is not None else ALLIED1F_DEFAULT_ADDR
+    resolved_port = None if simulate else resolve_port(port)
+
+    recorder: AirbagRecorder | None = None
+    if record_dir is not None:
+        recorder = AirbagRecorder(
+            record_dir,
+            protocol_request=f"{proto_key}:clear",
+            simulation=simulate,
+            port=resolved_port,
+        )
+
+    try:
+        if on_attempt is not None:
+            on_attempt(ALLIED1F_PROTOCOL_NAME, use_baud, use_addr, 1, 1)
+
+        sim_ser = _SimulatedAllied1FSerial(initial_fault=sim_initial_fault) if simulate else None
+        allied = Allied1FClient(
+            port=resolved_port,
+            baud=use_baud,
+            ser=sim_ser,
+            skip_break=simulate,
+            keyword_delay_s=0.0 if simulate else 0.017,
+            on_wire=recorder.record_wire if recorder is not None else None,
+        )
+        try:
+            keyword = allied.connect(use_addr)
+            assert allied.ecu_id is not None
+            info = AirbagConnectionInfo(
+                protocol=ALLIED1F_PROTOCOL_NAME,
+                baud=use_baud,
+                wire_byte=use_addr,
+                keyword=keyword,
+                id_strings=(
+                    f"P/N {allied.ecu_id.fiat_part_number}",
+                    f"Serial {allied.ecu_id.serial}",
+                    f"Date {allied.ecu_id.date}",
+                ),
+                raw_id_blocks=(allied.ecu_id.raw,),
+                simulation=simulate,
+                port=resolved_port,
+                session_dir=str(recorder.directory) if recorder is not None else None,
+            )
+            before = allied.read_fault_report()
+
+            if before.airbag_fault_code == 0x00 and not force:
+                if recorder is not None:
+                    recorder.set_result({"outcome": "nothing_to_clear", "before": before.to_dict()})
+                return info, before, None
+
+            if not simulate and not confirm_write:
+                assert confirm_fn is not None
+                if not confirm_fn(info, before):
+                    if recorder is not None:
+                        recorder.set_result({"outcome": "cancelled", "before": before.to_dict()})
+                    return info, before, None
+
+            reply = allied.clear_errors(
+                confirm_write=True,
+                settle_s=0.0 if simulate else settle_s,
+            )
+            after = allied.read_fault_report()
+            result = Allied1FClearResult(
+                tx_frame=CLEAR_ERRORS_FRAME,
+                rx_reply=reply,
+                before=before,
+                after=after,
+            )
+            if recorder is not None:
+                recorder.set_result(result.to_dict())
+            return info, before, result
+        finally:
+            allied.close()
+    finally:
+        if recorder is not None:
+            recorder.close()
 
 
 def read_airbag_faults(
