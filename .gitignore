@@ -26,3 +26,12 @@ dist/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Kernel module build artifacts (tools/vserial)
+*.ko
+*.o
+*.mod
+*.mod.c
+.*.cmd
+Module.symvers
+modules.order
