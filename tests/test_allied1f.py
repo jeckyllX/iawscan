@@ -11,12 +11,15 @@ from unittest.mock import patch
 from iawscan.airbag import clear_airbag_faults
 from iawscan.allied1f import (
     ALLIED1F_PROTOCOL_NAME,
+    CLEAR_ERRORS_ACK,
     CLEAR_ERRORS_FRAME,
+    CLEAR_ERRORS_REPLY_TIMEOUT_S,
     CMD_CLEAR_ERRORS,
     CMD_READ_BYTE,
     CMD_READ_ID,
     REG_AIRBAG_FAULT,
     REG_DEFECTIVE_INDEX_1,
+    REG_KEY_ON_SINCE_FAILURE,
     REG_PRETENSIONER_FAULT,
     REG_TIME_ELAPSED_1,
     REG_WRITE_PROTECT,
@@ -134,6 +137,7 @@ class Allied1FTests(unittest.TestCase):
                 REG_WRITE_PROTECT: 0x00,
                 REG_AIRBAG_FAULT: 0x04,
                 REG_DEFECTIVE_INDEX_1: 0x00,
+                REG_KEY_ON_SINCE_FAILURE: 0x01,
                 REG_TIME_ELAPSED_1: 0x08,
                 REG_PRETENSIONER_FAULT: 0xFF,
             }
@@ -152,15 +156,19 @@ class Allied1FTests(unittest.TestCase):
         self.assertEqual(report.airbag_fault_text, "Driver side resistance out of tolerance")
         self.assertEqual(report.pretensioner_fault_code, 0xFF)
         self.assertEqual(report.pretensioner_fault_text, "No fault / not fitted")
+        self.assertEqual(report.key_on_since_failure, 1)
         self.assertEqual(report.time_elapsed_1, 0x08)
         self.assertEqual(report.write_protect, 0x00)
         as_dict = report.to_dict()
         self.assertEqual(as_dict["airbag_fault_code"], "0x04")
+        self.assertEqual(as_dict["key_on_since_failure"], 1)
         self.assertTrue(as_dict["has_fault"])
 
     def test_clear_errors_requires_confirm_write_and_returns_raw_reply(self) -> None:
         self.assertEqual(CLEAR_ERRORS_FRAME, bytes((CMD_CLEAR_ERRORS, 0xFB, 0x04, 0xFB)))
-        ser = _FakeAllied1FSerial(clear_reply=bytes((0x05, 0xFA)))
+        self.assertEqual(CLEAR_ERRORS_ACK, bytes((0x04, 0xFB, 0xFF, 0x00)))
+        self.assertGreaterEqual(CLEAR_ERRORS_REPLY_TIMEOUT_S, 1.5)
+        ser = _FakeAllied1FSerial(clear_reply=CLEAR_ERRORS_ACK)
         with Allied1FClient(
             ser=ser,
             echo_kline=True,
@@ -172,7 +180,7 @@ class Allied1FTests(unittest.TestCase):
                 client.clear_errors()
             self.assertNotIn(CLEAR_ERRORS_FRAME, ser.sent_frames)
             reply = client.clear_errors(confirm_write=True, reply_timeout_s=0.05, settle_s=0.0)
-        self.assertEqual(reply, bytes((0x05, 0xFA)))
+        self.assertEqual(reply, CLEAR_ERRORS_ACK)
         self.assertEqual(ser.sent_frames.count(CLEAR_ERRORS_FRAME), 1)
 
     def test_clear_airbag_faults_simulation_and_skip_when_clean(self) -> None:

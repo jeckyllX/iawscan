@@ -33,9 +33,9 @@ ALLIED1F_KEYWORD_DELAY_S = 0.017
 CMD_READ_ID = 0x00
 CMD_READ_BYTE = 0x03
 # Clear-errors request for Allied Signal Airbag (1F). It is a
-# 4-byte frame [cmd, ~cmd, arg, ~arg] with cmd 0x04 and arg 0x04. Only the
-# request frame itself has been observed; the real ECU's acknowledgement has
-# not, so it stays out of READ_ONLY_CMDS and requires explicit write opt-in.
+# 4-byte frame [cmd, ~cmd, arg, ~arg] with cmd 0x04 and arg 0x04.
+# It stays out of READ_ONLY_CMDS and requires explicit write opt-in.
+# Real 46408349 units respond with CLEAR_ERRORS_ACK (~560-610 ms delay).
 CMD_CLEAR_ERRORS = 0x04
 CLEAR_ERRORS_ARG = 0x04
 CLEAR_ERRORS_FRAME = bytes((
@@ -44,6 +44,8 @@ CLEAR_ERRORS_FRAME = bytes((
     CLEAR_ERRORS_ARG,
     CLEAR_ERRORS_ARG ^ 0xFF,
 ))
+CLEAR_ERRORS_ACK = bytes((0x04, 0xFB, 0xFF, 0x00))
+CLEAR_ERRORS_REPLY_TIMEOUT_S = 1.5
 READ_ONLY_CMDS = frozenset((CMD_READ_ID, CMD_READ_BYTE))
 
 # TRW2 / Allied Signal Airbag (1F) register map (read-only observations).
@@ -53,6 +55,7 @@ READ_ONLY_CMDS = frozenset((CMD_READ_ID, CMD_READ_BYTE))
 REG_WRITE_PROTECT = 0x01
 REG_AIRBAG_FAULT = 0x02
 REG_DEFECTIVE_INDEX_1 = 0x03
+REG_KEY_ON_SINCE_FAILURE = 0x08
 REG_TIME_ELAPSED_1 = 0x09
 REG_PRETENSIONER_FAULT = 0x0B
 ID_BLOCK_RANGE_PRIMARY = (0x10, 0x1B)
@@ -94,6 +97,7 @@ class Allied1FFaultReport:
     defective_index_1: int
     time_elapsed_1: int
     pretensioner_fault_code: int
+    key_on_since_failure: int | None = None
 
     @property
     def airbag_fault_text(self) -> str:
@@ -108,7 +112,7 @@ class Allied1FFaultReport:
         return self.airbag_fault_code != 0x00 or self.pretensioner_fault_code not in (0x00, 0xFF)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "write_protect": f"0x{self.write_protect:02X}",
             "airbag_fault_code": f"0x{self.airbag_fault_code:02X}",
             "airbag_fault_text": self.airbag_fault_text,
@@ -118,6 +122,9 @@ class Allied1FFaultReport:
             "pretensioner_fault_text": self.pretensioner_fault_text,
             "has_fault": self.has_fault,
         }
+        if self.key_on_since_failure is not None:
+            out["key_on_since_failure"] = self.key_on_since_failure
+        return out
 
 
 @dataclass(frozen=True)
@@ -353,6 +360,7 @@ class Allied1FClient:
             write_protect=self.read_byte(REG_WRITE_PROTECT, timeout_s=timeout_s),
             airbag_fault_code=self.read_byte(REG_AIRBAG_FAULT, timeout_s=timeout_s),
             defective_index_1=self.read_byte(REG_DEFECTIVE_INDEX_1, timeout_s=timeout_s),
+            key_on_since_failure=self.read_byte(REG_KEY_ON_SINCE_FAILURE, timeout_s=timeout_s),
             time_elapsed_1=self.read_byte(REG_TIME_ELAPSED_1, timeout_s=timeout_s),
             pretensioner_fault_code=self.read_byte(REG_PRETENSIONER_FAULT, timeout_s=timeout_s),
         )
@@ -361,13 +369,14 @@ class Allied1FClient:
         self,
         *,
         confirm_write: bool = False,
-        reply_timeout_s: float = 0.6,
+        reply_timeout_s: float = CLEAR_ERRORS_REPLY_TIMEOUT_S,
         settle_s: float = 0.4,
     ) -> bytes:
         """Send the single 4-byte clear-errors frame (04 FB 04 FB) and return raw reply bytes.
 
-        The real ECU's acknowledgement format has not been verified yet, so this method
-        records and returns whatever bytes arrive without assuming a specific ACK frame.
+        On 46408349 units the ECU replies with 04 FB FF 00 roughly 560-610 ms after
+        the final transmitted byte. Any trailing bytes left in the input buffer are
+        cleared after the settle pause so subsequent register reads stay aligned.
         """
         if not confirm_write:
             raise ValueError(
@@ -378,4 +387,6 @@ class Allied1FClient:
         self._trace("rx", reply, "allied1f_clear_reply")
         if settle_s > 0:
             time.sleep(settle_s)
+        if self._ser is not None and hasattr(self._ser, "reset_input_buffer"):
+            self._ser.reset_input_buffer()
         return reply

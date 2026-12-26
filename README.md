@@ -124,8 +124,8 @@ Pass `--compat` if a USB-serial adapter drops frames (increases inter-byte polli
 
 - **`allied1f` (Allied Signal Airbag 1F / TRW2 family, `1200` baud `8N1`):** Uses 5-baud slow init (`0x80` = logical `0x00` with `7O1` odd parity), receives the 6-byte ISO keyword without sending a `~kw[2]` ACK, and frames requests as complemented byte pairs:
   - Identify: `00 FF 0A F5` -> 12-byte BCD date, serial, and Fiat part number.
-  - Read byte: `03 FC <reg> <~reg>` -> `<reg> <~reg> <val> <~val>` (`0x01` write protect, `0x02` airbag fault, `0x03` defective index 1, `0x09` time elapsed 1, `0x0B` pretensioner fault).
-  - Clear errors (write operation, `iawscan airbag clear`): sends the single 4-byte frame `04 FB 04 FB`, logs the raw reply bytes, pauses `0.4 s`, and re-reads the fault registers. Skips sending when `0x02` is already `0x00` unless `--force` is passed.
+  - Read byte: `03 FC <reg> <~reg>` -> `<reg> <~reg> <val> <~val>` (`0x01` write protect, `0x02` airbag fault, `0x03` defective index 1, `0x08` key ON since first failure, `0x09` time elapsed 1, `0x0B` pretensioner fault).
+  - Clear errors (write operation, `iawscan airbag clear`): sends the single 4-byte frame `04 FB 04 FB`, waits up to `1.5 s` for the `04 FB FF 00` ACK (~`560–610 ms` on `46408349`), pauses `0.4 s`, clears any trailing buffered bytes, and re-reads the fault registers. Skips sending when `0x02` is already `0x00` unless `--force` is passed.
 - **`fiat9141` / `kwp71` (read-only):** Block-exchange transport supporting only passive block titles (`0x00 RequestID`, `0x06 Disconnect`, `0x07 ReadTroubleCodes`, `0x09 Empty ACK`). Erase (`0x05`), memory write, and actuator opcodes are rejected by the transport.
 
 Safety and connection notes:
@@ -139,7 +139,7 @@ Safety and connection notes:
 Verified on real hardware using an FTDI FT232R VAG-COM KKL 409.1 USB cable and a Fiat 3-pin adapter with 12 V battery clips:
 
 - **Engine ECU (`IAW-18FD/1G7`):** Verified `cable-test` (`1200` and `7680` baud echo), `diagnose`, `codes`, `clear --verify` (with a 15 s key-OFF power-latch cycle to clear the stored flag), running-engine `live` capture, and session recording (`session.json`, `events.jsonl`, `data.csv`).
-- **Airbag ECU (`Allied Signal Airbag (1F)` / `46408349`):** Verified `airbag info` and `airbag faults` at `1200` baud (`5-baud 0x80` -> `55 A7 86 01 15 98`, no `0x79` ACK, `00 FF 0A F5` identify, and `03 FC <reg> <~reg>` register reads with TRW2 fault decoding).
+- **Airbag ECU (`Allied Signal Airbag (1F)` / `46408349`):** Verified `airbag info`, `airbag faults`, and `airbag clear` at `1200` baud (`5-baud 0x80` -> `55 A7 86 01 15 98`, no `0x79` ACK, `00 FF 0A F5` identify, `03 FC <reg> <~reg>` register reads with TRW2 fault decoding, and `04 FB 04 FB` -> `04 FB FF 00` clear ACK with `0x09` reset to `0x00` and `0x08` tracking key-ON cycles since failure).
 
 ## Safety Guardrails & Hazardous Commands
 
@@ -169,8 +169,21 @@ with connect(ecu="iaw18fd") as session:
         print(fault.name, fault.active, fault.stored, fault.cause)
 ```
 
+## Offline Tooling & Protocol Notes
+
+- [`docs/allied1f-protocol.md`](docs/allied1f-protocol.md) — Allied Signal Airbag (1F) / `46408349` framing, register map, fault-code table, and emulator observations.
+- [`tools/README.md`](tools/README.md) — build and usage instructions for `tools/allied1f_emu.py`, the out-of-tree Linux virtual serial pair driver (`tools/vserial/`), and the optional Wine `ioctl` shim (`tools/wine_serial_shim.c`).
+
+## Project Layout
+
+- `iawscan/` — protocol transports (`protocol.py`, `fiat9141.py`, `allied1f.py`), ECU profiles (`ecus/`), session orchestration (`session.py`, `airbag.py`), recording (`recorder.py`), and CLI (`cli.py`).
+- `tests/` — offline unit tests and mock-serial simulations (including `tests/test_allied1f_emu.py` using a synthetic dump).
+- `docs/` — protocol documentation.
+- `tools/` — offline emulator, virtual serial driver, and PTY `ioctl` shim.
+
 ## Tests
 
 ```bash
 python3 -m unittest discover -s tests -v
+python3 -m unittest tests/test_allied1f_emu.py -v
 ```

@@ -1027,6 +1027,8 @@ def print_airbag_faults(report: AirbagFaultReport) -> None:
         print(f"Airbag fault (0x02):        {df['airbag_fault_code']} - {df['airbag_fault_text']}")
         print(f"Pretensioner fault (0x0B):  {df['pretensioner_fault_code']} - {df['pretensioner_fault_text']}")
         print(f"Defective index 1 (0x03):   {df['defective_index_1']}")
+        if "key_on_since_failure" in df:
+            print(f"Key ON since failure (0x08): {df['key_on_since_failure']}")
         print(f"Time elapsed 1 (0x09):      {df['time_elapsed_1']}")
         print(f"Write protect (0x01):       {df['write_protect']}")
         return
@@ -1180,7 +1182,8 @@ def cmd_airbag_clear(args: argparse.Namespace) -> int:
     print()
     print(f"Sent clear frame: {result.tx_frame.hex(' ').upper()}")
     rx_text = result.rx_reply.hex(" ").upper() if result.rx_reply else "(no reply)"
-    print(f"Raw ECU reply:    {rx_text}")
+    ack_note = " (ACK)" if result.rx_reply == bytes((0x04, 0xFB, 0xFF, 0x00)) else ""
+    print(f"Raw ECU reply:    {rx_text}{ack_note}")
     print()
     before_d = result.before.to_dict()
     after_d = result.after.to_dict()

@@ -1,7 +1,7 @@
 # Out-of-tree build for the virtual serial-port pair.
 #
 #   make            build vserial.ko for the running kernel
-#   sudo modprobe tty_vserial   (or: sudo insmod vserial.ko)
+#   sudo insmod vserial.ko
 #   sudo rmmod vserial
 #   make clean
 

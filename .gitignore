@@ -5,6 +5,9 @@ dmesg.log
 # Local agent instructions
 AGENTS.md
 
+# Local machine setup notes (contain local paths)
+LOCAL_SETUP.md
+
 # Recorded vehicle sessions
 sessions/
 

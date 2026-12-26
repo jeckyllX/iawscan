@@ -26,7 +26,7 @@ Requests use complemented byte pairs `[cmd, ~cmd, arg, ~arg]`. No keyword ACK
 | --- | --- | --- |
 | Identify | `00 FF 0A F5` | 12 bytes (BCD date, 4-byte serial, 5-byte BCD Fiat part number) |
 | Read register | `03 FC <reg> <~reg>` | `<reg> <~reg> <val> <~val>` |
-| Clear errors | `04 FB 04 FB` | Single 4-byte request frame; real ECU reply not yet recorded |
+| Clear errors | `04 FB 04 FB` | `04 FB FF 00` (~`560–610 ms` after last TX byte) |
 | Unsupported / NAK | any unknown frame | `05 FA` |
 
 Synthetic identify reply example (`01/01/1998`, serial `10203040`, P/N `46408349`):
@@ -42,7 +42,8 @@ Synthetic identify reply example (`01/01/1998`, serial `10203040`, P/N `46408349
 | `0x01` | Write protect | `0x00` observed when unlocked |
 | `0x02` | Airbag fault code | See fault table below |
 | `0x03` | Defective index 1 | Extended index when `0x02 = 0x01` |
-| `0x09` | Time elapsed 1 | Live counter |
+| `0x08` | Key ON since first failure | Increments per ignition-ON cycle while fault persists |
+| `0x09` | Time elapsed 1 | Live counter; resets to `0x00` after `04 FB 04 FB` |
 | `0x0B` | Pretensioner fault code | `0xFF` on driver-only units without pretensioners |
 | `0x10..0x1B` | Primary 12-byte ID block | Date, serial, and Fiat part number |
 | `0x20..0x2B` | Mirrored 12-byte ID block | Copy of `0x10..0x1B` |
@@ -83,7 +84,13 @@ Using `tools/allied1f_emu.py` with a local register dump:
   complement in the response.
 - **Clear frame:** Sending `04 FB 04 FB` is the entire clear request; with
   `--ack-clear` echoing the frame back, no follow-up write or login frame was
-  sent and the read sweep resumed after ~`0.4 s`.
+  sent and the read sweep resumed after ~`0.4 s`. On a `46408349` unit, the
+  actual reply is `04 FB FF 00` (~`560–610 ms` after the final TX byte), and
+  `0x09` resets to `0x00`. If the physical fault is still present, `0x02`
+  immediately continues to report it.
+- **Address complement handling:** On `46408349` units, the ECU accepts
+  mismatched address complement bytes on `03 FC` reads (for example
+  `03 FC 1C F5`) and replies with the recomputed complement (`1C E3 00 FF`).
 - **Argument independence:** Varying register `0x02` across `0x01`, `0x02`,
   `0x04`, `0x05`, `0x06`, and `0x08` produced the same `04 FB 04 FB` frame in
   every case. With `0x02 = 0x00`, no clear frame was emitted.
